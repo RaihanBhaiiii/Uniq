@@ -1,8 +1,8 @@
 [package]
 name = "uniq-engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Uniq browser engine core: HTML parsing (html5ever), CSS (cssparser/selectors), block layout, software rendering (tiny-skia), JS (Boa)"
+description = "Uniq browser engine core: HTML parsing (html5ever), CSS (cssparser/selectors), flex/grid layout, software rendering (tiny-skia), JS (Boa), networking + cookies + storage"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -25,5 +25,8 @@ tiny-skia = "0.12"      # software rasterizer
 fontdue = "0.9"         # pure-Rust font rasterization
 url = "2.5"             # URL parsing/resolution
 tendril = "0.5"         # string buffers used by html5ever
+ureq = { version = "3.5", features = ["rustls", "gzip", "platform-verifier"] } # HTTP(S) fetching; platform-verifier = OS trust store (Android system CAs, corporate proxies) instead of only webpki roots
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] } # image decoding
+base64 = "0.23" # decoding data: URIs for <img>
 
 boa_engine = { version = "0.22", optional = true }

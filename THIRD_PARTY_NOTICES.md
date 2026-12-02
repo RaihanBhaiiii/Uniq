@@ -18,7 +18,9 @@ local cargo registry on 2026-12-02.
 | Font rasterization | `fontdue` 0.9.5 | MIT OR Apache-2.0 OR Zlib | Text measurement and glyph rasterization |
 | JavaScript engine | `boa_engine` 0.22.0 (optional, `js` feature) | Unlicense OR MIT | JS execution + DOM binding |
 | URL parsing | `url` 2.5.9 | MIT OR Apache-2.0 | URL parsing/resolution |
-| HTTP fetch (test harness) | `ureq` 3.5.2 | MIT OR Apache-2.0 | `uniq-render` fetching pages/stylesheets |
+| HTTP fetch | `ureq` 3.5.2 | MIT OR Apache-2.0 | Engine HTTP(S) fetching (`net.rs`) + cookies |
+| Image decoding | `image` 0.25.10 | MIT OR Apache-2.0 | PNG/JPEG/GIF/WebP decoding (`images.rs`) |
+| Base64 | `base64` 0.23.1 | MIT OR Apache-2.0 | Decoding `data:` URIs for `<img>` |
 | JNI bindings | `jni` 0.22.4 | MIT OR Apache-2.0 | Android embedding |
 | C library types | `libc` 0.2.191 | MIT OR Apache-2.0 | `malloc`/`free` in the C ABI |
 | Small vectors | `smallvec` 1.16.6 | MIT OR Apache-2.0 | Transitive (via html5ever/cssparser) |

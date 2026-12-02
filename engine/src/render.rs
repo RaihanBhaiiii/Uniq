@@ -1,16 +1,18 @@
 //! Rendering: paint the layout tree into an RGBA bitmap with tiny-skia.
 //!
 //! Software only — no GPU. Text is rasterized with `fontdue` (glyph
-//! coverage bitmaps blitted by hand); backgrounds, borders, image
-//! placeholders and form controls are filled rectangles via tiny-skia.
+//! coverage bitmaps blitted by hand); backgrounds, borders, real decoded
+//! images (scaled), image placeholders, form controls, and `<video>` /
+//! `<audio>` player overlays are painted with tiny-skia.
 //!
 //! `Pixmap` pixels are premultiplied RGBA; `encode_png()` un-premultiplies
 //! on output, so PNG bytes are correct.
 
-use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 use crate::css::Rgba;
-use crate::layout::{BoxRef, InlineContent};
+use crate::css::{Overflow, Visibility};
+use crate::layout::{BoxRef, InlineContent, MediaKind};
 
 /// Paint the layout tree into a new pixmap of the viewport size.
 /// `scroll_y` is the document-space offset of the viewport top.
@@ -24,26 +26,30 @@ pub fn render_to_pixmap(
     let mut pixmap = Pixmap::new(viewport_width.max(1), viewport_height.max(1))
         .unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
     pixmap.fill(Color::from_rgba8(255, 255, 255, 255));
-    paint_box(root, &mut pixmap, scroll_y, font);
+    paint_box(root, &mut pixmap, scroll_y, font, false);
     pixmap
 }
 
-fn paint_box(b: &BoxRef, pixmap: &mut Pixmap, scroll_y: f32, font: Option<&fontdue::Font>) {
+fn paint_box(
+    b: &BoxRef,
+    pixmap: &mut Pixmap,
+    scroll_y: f32,
+    font: Option<&fontdue::Font>,
+    parent_fixed: bool,
+) {
     let b = b.borrow();
     let style = &b.style;
 
+    // Hidden subtrees paint nothing.
+    if style.visibility == Visibility::Hidden || style.opacity <= 0.0 {
+        return;
+    }
+    let fixed = b.fixed || parent_fixed;
+    let scroll = if fixed { 0.0 } else { scroll_y };
+
     let bx = b.x;
-    let by = b.y - scroll_y;
-    let bw = b.content_width
-        + style.padding[1]
-        + style.padding[3]
-        + style.border_width[1]
-        + style.border_width[3];
-    let bh = b.content_height
-        + style.padding[0]
-        + style.padding[2]
-        + style.border_width[0]
-        + style.border_width[2];
+    let by = b.y - scroll;
+    let (bw, bh) = b.border_box_size();
 
     // Background.
     if let Some(bg) = style.background {
@@ -80,12 +86,25 @@ fn paint_box(b: &BoxRef, pixmap: &mut Pixmap, scroll_y: f32, font: Option<&fontd
                 text,
                 x,
                 y,
+                width,
                 color,
                 font_size,
+                underline,
                 ..
             } => {
                 if let Some(f) = font {
-                    draw_text(pixmap, f, text, *x, *y - scroll_y, *font_size, *color);
+                    draw_text(pixmap, f, text, *x, *y - scroll, *font_size, *color);
+                    if *underline {
+                        // Underline just below the baseline.
+                        fill_rect(
+                            pixmap,
+                            *x,
+                            *y - scroll + font_size * 1.05,
+                            *width,
+                            1.0,
+                            *color,
+                        );
+                    }
                 }
             }
             InlineContent::Image {
@@ -94,18 +113,48 @@ fn paint_box(b: &BoxRef, pixmap: &mut Pixmap, scroll_y: f32, font: Option<&fontd
                 width,
                 height,
                 alt,
+                image,
                 ..
             } => {
                 let ix = *x;
-                let iy = *y - scroll_y;
-                fill_rect(pixmap, ix, iy, *width, *height, Rgba(238, 238, 238, 255));
-                fill_rect(pixmap, ix, iy, *width, 1.0, Rgba(180, 180, 180, 255));
-                fill_rect(pixmap, ix, iy + height - 1.0, *width, 1.0, Rgba(180, 180, 180, 255));
-                fill_rect(pixmap, ix, iy, 1.0, *height, Rgba(180, 180, 180, 255));
-                fill_rect(pixmap, ix + width - 1.0, iy, 1.0, *height, Rgba(180, 180, 180, 255));
-                if let Some(f) = font {
-                    let label = if alt.is_empty() { "IMG" } else { alt.as_str() };
-                    draw_text(pixmap, f, label, ix + 4.0, iy + 4.0, 10.0, Rgba(120, 120, 120, 255));
+                let iy = *y - scroll;
+                match image {
+                    Some(img) => {
+                        draw_image(pixmap, img, ix, iy, *width, *height);
+                    }
+                    None => {
+                        fill_rect(pixmap, ix, iy, *width, *height, Rgba(238, 238, 238, 255));
+                        fill_rect(pixmap, ix, iy, *width, 1.0, Rgba(180, 180, 180, 255));
+                        fill_rect(
+                            pixmap,
+                            ix,
+                            iy + height - 1.0,
+                            *width,
+                            1.0,
+                            Rgba(180, 180, 180, 255),
+                        );
+                        fill_rect(pixmap, ix, iy, 1.0, *height, Rgba(180, 180, 180, 255));
+                        fill_rect(
+                            pixmap,
+                            ix + width - 1.0,
+                            iy,
+                            1.0,
+                            *height,
+                            Rgba(180, 180, 180, 255),
+                        );
+                        if let Some(f) = font {
+                            let label = if alt.is_empty() { "IMG" } else { alt.as_str() };
+                            draw_text(
+                                pixmap,
+                                f,
+                                label,
+                                ix + 4.0,
+                                iy + 4.0,
+                                10.0,
+                                Rgba(120, 120, 120, 255),
+                            );
+                        }
+                    }
                 }
             }
             InlineContent::Control {
@@ -117,7 +166,7 @@ fn paint_box(b: &BoxRef, pixmap: &mut Pixmap, scroll_y: f32, font: Option<&fontd
                 ..
             } => {
                 let cx = *x;
-                let cy = *y - scroll_y;
+                let cy = *y - scroll;
                 fill_rect(pixmap, cx, cy, *width, *height, Rgba(255, 255, 255, 255));
                 fill_rect(pixmap, cx, cy, *width, 1.0, Rgba(150, 150, 150, 255));
                 fill_rect(pixmap, cx, cy + height - 1.0, *width, 1.0, Rgba(150, 150, 150, 255));
@@ -135,11 +184,166 @@ fn paint_box(b: &BoxRef, pixmap: &mut Pixmap, scroll_y: f32, font: Option<&fontd
                     );
                 }
             }
+            InlineContent::Media {
+                x,
+                y,
+                width,
+                height,
+                kind,
+                ..
+            } => {
+                draw_media(pixmap, *x, *y - scroll, *width, *height, *kind, font);
+            }
         }
     }
 
     for child in &b.children {
-        paint_box(child, pixmap, scroll_y, font);
+        paint_box(child, pixmap, scroll_y, font, fixed);
+    }
+
+    let _ = Overflow::Visible; // overflow clipping is not implemented yet
+}
+
+/// Draw a decoded image, scaled to (width × height) with bilinear
+/// filtering. `tiny-skia`'s `draw_pixmap` cannot scale (its pattern
+/// transform is fixed), so the image is resampled into a temporary
+/// pixmap at the target size first.
+fn draw_image(
+    pixmap: &mut Pixmap,
+    image: &crate::images::DecodedImage,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) {
+    let tw = width.round().max(1.0) as u32;
+    let th = height.round().max(1.0) as u32;
+    let src = &image.pixmap;
+    let scaled = if src.width() == tw && src.height() == th {
+        src.clone()
+    } else {
+        scale_pixmap(src, tw, th)
+    };
+    let paint = PixmapPaint::default();
+    pixmap.draw_pixmap(
+        x.round() as i32,
+        y.round() as i32,
+        scaled.as_ref(),
+        &paint,
+        Transform::identity(),
+        None,
+    );
+}
+
+/// Bilinear resample of a premultiplied-RGBA pixmap.
+fn scale_pixmap(src: &Pixmap, tw: u32, th: u32) -> Pixmap {
+    let sw = src.width();
+    let sh = src.height();
+    let mut out = Pixmap::new(tw, th).unwrap_or_else(|| Pixmap::new(1, 1).unwrap());
+    let src_data = src.data();
+    let out_data = out.data_mut();
+    for oy in 0..th {
+        let sy = (oy as f32 + 0.5) * sh as f32 / th as f32 - 0.5;
+        let y0 = sy.floor().max(0.0) as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+        for ox in 0..tw {
+            let sx = (ox as f32 + 0.5) * sw as f32 / tw as f32 - 0.5;
+            let x0 = sx.floor().max(0.0) as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+            let idx = |x: u32, y: u32| -> usize { ((y * sw + x) * 4) as usize };
+            let oidx = ((oy * tw + ox) * 4) as usize;
+            for ch in 0..4 {
+                let p00 = src_data[idx(x0, y0) + ch] as f32;
+                let p10 = src_data[idx(x1, y0) + ch] as f32;
+                let p01 = src_data[idx(x0, y1) + ch] as f32;
+                let p11 = src_data[idx(x1, y1) + ch] as f32;
+                let v = p00 * (1.0 - fx) * (1.0 - fy)
+                    + p10 * fx * (1.0 - fy)
+                    + p01 * (1.0 - fx) * fy
+                    + p11 * fx * fy;
+                out_data[oidx + ch] = v.round() as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Draw a `<video>` / `<audio>` placeholder: a dark box with a play
+/// triangle (video) or a control bar (audio). This is honest chrome for
+/// a media element with no decoder — playback itself needs a platform
+/// backend (see `media.rs`).
+fn draw_media(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    kind: MediaKind,
+    font: Option<&fontdue::Font>,
+) {
+    match kind {
+        MediaKind::Video => {
+            fill_rect(pixmap, x, y, width, height, Rgba(0, 0, 0, 255));
+            // Play triangle in the middle.
+            let cx = x + width / 2.0;
+            let cy = y + height / 2.0;
+            let s = (width.min(height) * 0.2).max(8.0);
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - s * 0.6, cy - s);
+            pb.line_to(cx - s * 0.6, cy + s);
+            pb.line_to(cx + s, cy);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(255, 255, 255, 255);
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            if let Some(f) = font {
+                draw_text(
+                    pixmap,
+                    f,
+                    "VIDEO — no decoder in this engine",
+                    x + 6.0,
+                    y + height - 18.0,
+                    11.0,
+                    Rgba(200, 200, 200, 255),
+                );
+            }
+        }
+        MediaKind::Audio => {
+            fill_rect(pixmap, x, y, width, height, Rgba(240, 240, 240, 255));
+            fill_rect(pixmap, x, y, width, 1.0, Rgba(180, 180, 180, 255));
+            fill_rect(pixmap, x, y + height - 1.0, width, 1.0, Rgba(180, 180, 180, 255));
+            // Play triangle at the left.
+            let cx = x + 14.0;
+            let cy = y + height / 2.0;
+            let s = 6.0;
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - s * 0.6, cy - s);
+            pb.line_to(cx - s * 0.6, cy + s);
+            pb.line_to(cx + s, cy);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(60, 60, 60, 255);
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            if let Some(f) = font {
+                draw_text(
+                    pixmap,
+                    f,
+                    "AUDIO — no decoder in this engine",
+                    x + 28.0,
+                    y + (height - 12.0) / 2.0,
+                    11.0,
+                    Rgba(90, 90, 90, 255),
+                );
+            }
+        }
     }
 }
 

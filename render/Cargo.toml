@@ -1,6 +1,6 @@
 [package]
 name = "uniq-render"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "CLI test harness for the Uniq engine: fetch/parse a page and write a PNG screenshot"
 license = "MIT OR Apache-2.0"
@@ -11,4 +11,3 @@ path = "src/main.rs"
 
 [dependencies]
 uniq-engine = { path = "../engine" }
-ureq = { version = "3.5", features = ["rustls", "gzip"] }

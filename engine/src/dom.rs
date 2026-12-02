@@ -56,6 +56,9 @@ pub struct Node {
     pub parent: RefCell<Option<Handle>>,
     pub children: RefCell<Vec<Handle>>,
     pub data: NodeData,
+    /// Last laid-out border-box size (width, height), written by the
+    /// layout pass. JS reads it for `offsetWidth` / `offsetHeight`.
+    pub layout_size: RefCell<Option<(f32, f32)>>,
 }
 
 impl Node {
@@ -64,6 +67,7 @@ impl Node {
             parent: RefCell::new(None),
             children: RefCell::new(Vec::new()),
             data,
+            layout_size: RefCell::new(None),
         })
     }
 
@@ -452,6 +456,103 @@ pub fn append_node(parent: &Handle, child: Handle) {
     parent.children.borrow_mut().push(child);
 }
 
+/// Detach a node from its parent (used by `element.remove()`).
+pub fn remove_node(node: &Handle) {
+    remove_from_parent(node);
+}
+
+/// Insert `child` into `parent` before `before` (or at the end when
+/// `before` is `None`). Used by `insertBefore`.
+pub fn insert_before_node(parent: &Handle, child: Handle, before: Option<&Handle>) {
+    // Detach from any old parent first.
+    if child.parent.borrow().is_some() {
+        remove_from_parent(&child);
+    }
+    *child.parent.borrow_mut() = Some(parent.clone());
+    let mut children = parent.children.borrow_mut();
+    match before {
+        Some(b) => {
+            let pos = children
+                .iter()
+                .position(|c| Rc::ptr_eq(c, b))
+                .unwrap_or(children.len());
+            children.insert(pos, child);
+        }
+        None => children.push(child),
+    }
+}
+
+/// Clone a node. `deep` clones the whole subtree; shallow clones only
+/// the element and its attributes.
+pub fn clone_node(node: &Handle, deep: bool) -> Handle {
+    let cloned = match &node.data {
+        NodeData::Element { name, attrs, .. } => Node::new_element(
+            name.clone(),
+            attrs.borrow().clone(),
+        ),
+        NodeData::Text { contents } => Node::new(NodeData::Text {
+            contents: RefCell::new(contents.borrow().clone()),
+        }),
+        NodeData::Comment { contents } => Node::new(NodeData::Comment {
+            contents: contents.clone(),
+        }),
+        NodeData::Document => Node::new(NodeData::Document),
+        NodeData::Fragment => Node::new(NodeData::Fragment),
+        NodeData::Doctype {
+            name,
+            public_id,
+            system_id,
+        } => Node::new(NodeData::Doctype {
+            name: name.clone(),
+            public_id: public_id.clone(),
+            system_id: system_id.clone(),
+        }),
+        NodeData::ProcessingInstruction { target, data } => {
+            Node::new(NodeData::ProcessingInstruction {
+                target: target.clone(),
+                data: data.clone(),
+            })
+        }
+    };
+    if deep {
+        for child in children(node) {
+            let child_clone = clone_node(&child, true);
+            append_node(&cloned, child_clone);
+        }
+    }
+    cloned
+}
+
+/// Record the laid-out border-box size of a node (layout pass only).
+pub fn set_layout_size(node: &Handle, width: f32, height: f32) {
+    *node.layout_size.borrow_mut() = Some((width, height));
+}
+
+/// The last laid-out border-box size of a node, if it was laid out.
+pub fn layout_size(node: &Handle) -> Option<(f32, f32)> {
+    *node.layout_size.borrow()
+}
+
+/// The previous sibling node (any type), if any.
+pub fn prev_sibling(node: &Handle) -> Option<Handle> {
+    let p = parent(node)?;
+    let kids = children(&p);
+    let pos = kids.iter().position(|c| Rc::ptr_eq(c, node))?;
+    if pos == 0 {
+        None
+    } else {
+        Some(kids[pos - 1].clone())
+    }
+}
+
+/// The next sibling node (any type), if any.
+pub fn next_sibling(node: &Handle) -> Option<Handle> {
+    let p = parent(node)?;
+    let kids = children(&p);
+    let pos = kids.iter().position(|c| Rc::ptr_eq(c, node))?;
+    kids.get(pos + 1).cloned()
+}
+
 /// Create a detached element with the given tag name (used by
 /// `document.createElement`).
 pub fn create_element(tag: &str) -> Handle {
@@ -459,6 +560,29 @@ pub fn create_element(tag: &str) -> Handle {
         QualName::new(None, markup5ever::ns!(), tag.into()),
         Vec::new(),
     )
+}
+
+/// Create a detached text node (used by JS `prepend` / `append` with
+/// string arguments).
+pub fn create_text(text: &str) -> Handle {
+    Node::new(NodeData::Text {
+        contents: RefCell::new(text.into()),
+    })
+}
+
+/// Parse an HTML fragment and return its top-level nodes (used by JS
+/// `insertAdjacentHTML`). The fragment is parsed as a document body so
+/// elements, text and comments all come through.
+pub fn parse_fragment(html: &str) -> Vec<Handle> {
+    let wrapped = format!("<html><body>{html}</body></html>");
+    let doc = parse_html(wrapped.as_bytes());
+    let body = all_elements(&doc)
+        .into_iter()
+        .find(|el| tag_name(el).as_deref() == Some("body"));
+    match body {
+        Some(b) => children(&b),
+        None => Vec::new(),
+    }
 }
 
 /// The previous element sibling, if any.

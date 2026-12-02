@@ -1,17 +1,18 @@
 //! `uniq-render` — CLI test harness for the Uniq engine.
 //!
-//! Fetches (http/https) or reads (file) a page, runs it through the
-//! engine, and writes a PNG screenshot.
+//! Loads a page (fetched over http/https, or read from a file) through
+//! the engine and writes a PNG screenshot of the viewport.
 //!
 //! Usage:
 //! ```text
 //! uniq-render [--width 800] [--height 600] [--font /path/to/font.ttf]
-//!             [--out out.png] [--scroll 0] <url | path-to-html-file>
+//!             [--out out.png] [--scroll 0] [--wait 0] <url | path-to-html-file>
 //! ```
 //!
-//! If no `--font` is given, the harness looks for DejaVu Sans in the
-//! usual system locations (and Roboto on Android). Without a font, text
-//! is laid out with estimated widths and not drawn.
+//! `--wait <ms>` runs JS timers for that long after load (e.g. for
+//! `setTimeout` content). If no `--font` is given, the harness looks for
+//! DejaVu Sans in the usual system locations (and Roboto on Android).
+//! Without a font, text is laid out with estimated widths and not drawn.
 
 use std::env;
 use std::fs;
@@ -33,6 +34,7 @@ struct Args {
     font: Option<String>,
     out: String,
     scroll: f32,
+    wait_ms: u64,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -43,6 +45,7 @@ fn parse_args() -> Result<Args, String> {
         font: None,
         out: "out.png".to_string(),
         scroll: 0.0,
+        wait_ms: 0,
     };
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -50,6 +53,11 @@ fn parse_args() -> Result<Args, String> {
             "--width" => args.width = next_float(&mut it, "--width")?,
             "--height" => args.height = next_float(&mut it, "--height")?,
             "--scroll" => args.scroll = next_float(&mut it, "--scroll")?,
+            "--wait" => {
+                args.wait_ms = next_value(&mut it, "--wait")?
+                    .parse::<u64>()
+                    .map_err(|_| "--wait needs a number of milliseconds".to_string())?
+            }
             "--font" => args.font = Some(next_value(&mut it, "--font")?),
             "--out" => args.out = next_value(&mut it, "--out")?,
             "--help" | "-h" => {
@@ -72,8 +80,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn next_value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
-    it.next()
-        .ok_or_else(|| format!("{flag} needs a value"))
+    it.next().ok_or_else(|| format!("{flag} needs a value"))
 }
 
 fn next_float(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<f32, String> {
@@ -85,27 +92,8 @@ fn next_float(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<f32, 
 fn print_usage() {
     eprintln!(
         "usage: uniq-render [--width 800] [--height 600] [--font /path/to/font.ttf]\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[--out out.png] [--scroll 0] <url | path-to-html-file>"
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[--out out.png] [--scroll 0] [--wait 0] <url | path-to-html-file>"
     );
-}
-
-fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let mut response = ureq::get(url)
-        .call()
-        .map_err(|e| format!("fetch failed: {e}"))?;
-    response
-        .body_mut()
-        .read_to_vec()
-        .map_err(|e| format!("read body failed: {e}"))
-}
-
-fn load(arg: &str) -> Result<(Vec<u8>, String), String> {
-    if arg.starts_with("http://") || arg.starts_with("https://") {
-        Ok((fetch(arg)?, arg.to_string()))
-    } else {
-        let bytes = fs::read(arg).map_err(|e| format!("read file failed: {e}"))?;
-        Ok((bytes, String::new()))
-    }
 }
 
 fn find_font(explicit: &Option<String>) -> Option<Vec<u8>> {
@@ -113,6 +101,22 @@ fn find_font(explicit: &Option<String>) -> Option<Vec<u8>> {
         return fs::read(path).ok();
     }
     DEFAULT_FONT_PATHS.iter().find_map(|p| fs::read(p).ok())
+}
+
+/// Fraction of pixels in the rendered viewport that are not (near-)white:
+/// a rough "did anything paint?" signal.
+fn non_white_fraction(rgba: &[u8]) -> f64 {
+    if rgba.is_empty() {
+        return 0.0;
+    }
+    let pixels = rgba.len() / 4;
+    let mut painted = 0usize;
+    for px in rgba.chunks_exact(4) {
+        if px[0] < 250 || px[1] < 250 || px[2] < 250 {
+            painted += 1;
+        }
+    }
+    painted as f64 / pixels as f64
 }
 
 fn main() -> ExitCode {
@@ -125,13 +129,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let (bytes, base_url) = match load(&args.input) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
+    let is_url = args.input.starts_with("http://") || args.input.starts_with("https://");
 
     let mut engine = Engine::new();
     match find_font(&args.font) {
@@ -143,19 +141,27 @@ fn main() -> ExitCode {
         None => eprintln!("warning: no font found; text will not be drawn"),
     }
     engine.set_viewport(args.width, args.height);
-    engine.load_html(&bytes, &base_url);
 
-    // Fetch linked stylesheets (the embedder's job in real use) and feed
-    // them back to the engine.
-    for css_url in engine.link_stylesheets() {
-        match fetch(&css_url) {
-            Ok(css_bytes) => {
-                let css = String::from_utf8_lossy(&css_bytes);
-                engine.add_stylesheet(&css);
-                println!("stylesheet: {css_url} ({} bytes)", css_bytes.len());
-            }
-            Err(e) => eprintln!("warning: stylesheet {css_url} not fetched: {e}"),
+    if is_url {
+        // The engine fetches the page, its stylesheets, images and
+        // scripts, and runs the JS.
+        if let Err(e) = engine.load_url(&args.input) {
+            eprintln!("load failed: {e}");
+            return ExitCode::from(1);
         }
+    } else {
+        let bytes = match fs::read(&args.input) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("read file failed: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        engine.load_html(&bytes, "");
+    }
+
+    if args.wait_ms > 0 {
+        engine.pump_timers(args.wait_ms);
     }
     if args.scroll != 0.0 {
         engine.scroll_to(args.scroll);
@@ -164,6 +170,8 @@ fn main() -> ExitCode {
     let title = engine.title();
     let nodes = engine.node_count();
     let content_height = engine.content_height();
+    let rgba = engine.render_rgba();
+    let painted = non_white_fraction(&rgba);
     let png = match engine.render_png() {
         Some(p) => p,
         None => {
@@ -177,11 +185,25 @@ fn main() -> ExitCode {
     }
 
     println!("source: {}", args.input);
-    println!("bytes: {}", bytes.len());
+    println!("final url: {}", engine.current_url());
     println!("title: {}", if title.is_empty() { "(none)" } else { &title });
     println!("nodes: {nodes}");
     println!("content height: {:.0}px", content_height);
     println!("viewport: {:.0}x{:.0}", args.width, args.height);
+    println!("painted: {:.1}%", painted * 100.0);
+    println!("images decoded: {}", engine.images_decoded());
+    println!("media backend: {}", engine.media_backend_name());
+    println!("js errors: {}", engine.js_errors().len());
+    for e in engine.js_errors() {
+        println!("  js error: {e}");
+    }
+    println!("load errors: {}", engine.load_errors().len());
+    for e in engine.load_errors().iter().take(10) {
+        println!("  load error: {e}");
+    }
+    if let Some(nav) = engine.pending_navigation() {
+        println!("pending navigation: {nav}");
+    }
     println!("png: {} ({} bytes)", args.out, png.len());
     ExitCode::SUCCESS
 }

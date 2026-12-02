@@ -5,7 +5,8 @@
 //! that handle.
 //!
 //! Ownership rules for the C ABI:
-//! * Strings returned by `uniq_engine_click` / `uniq_engine_eval_js` /
+//! * Strings returned by `uniq_engine_click` / `uniq_engine_dispatch_click`
+//!   / `uniq_engine_pending_navigation` / `uniq_engine_eval_js` /
 //!   `uniq_engine_title` are heap-allocated with `malloc`; free them with
 //!   `uniq_engine_free_string`.
 //! * `uniq_engine_render_png` allocates its buffer with `malloc`; free it
@@ -52,10 +53,10 @@ fn string_to_c(s: &str) -> *mut c_char {
     CString::new(s).unwrap_or_default().into_raw()
 }
 
-/// Engine version string, e.g. `"0.1.0"`. Static storage — do not free.
+/// Engine version string, e.g. `"0.2.0"`. Static storage — do not free.
 #[no_mangle]
 pub extern "C" fn uniq_engine_version() -> *const c_char {
-    static VERSION: &[u8] = b"0.1.0\0";
+    static VERSION: &[u8] = b"0.2.0\0";
     VERSION.as_ptr() as *const c_char
 }
 
@@ -95,6 +96,68 @@ pub extern "C" fn uniq_engine_load_html(
     let bytes = unsafe { slice::from_raw_parts(html, len) };
     engine.load_html(bytes, &cstr_to_string(base_url));
     0
+}
+
+/// Fetch a page over HTTP(S) and load it (stylesheets, images, scripts
+/// included). Returns 0 on success, -1 on error (bad handle, null URL,
+/// or the page itself could not be fetched).
+#[no_mangle]
+pub extern "C" fn uniq_engine_load_url(ptr: *mut UniqEngine, url: *const c_char) -> c_int {
+    let Some(engine) = engine_ptr(ptr) else {
+        return -1;
+    };
+    if url.is_null() {
+        return -1;
+    }
+    match engine.load_url(&cstr_to_string(url)) {
+        Ok(()) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// Run due JS timers (and XHR completions) for up to `ms` milliseconds,
+/// then re-lay out. Returns -1 if the handle is null.
+#[no_mangle]
+pub extern "C" fn uniq_engine_pump(ptr: *mut UniqEngine, ms: u64) -> c_int {
+    let Some(engine) = engine_ptr(ptr) else {
+        return -1;
+    };
+    engine.pump_timers(ms);
+    0
+}
+
+/// Dispatch a `click` at a point in *viewport* coordinates: runs JS
+/// `click` handlers on the element (and ancestors), then re-lays out.
+/// Returns a heap-allocated URL string (free with
+/// `uniq_engine_free_string`) when the clicked element is inside an
+/// `<a href>`, or null.
+#[no_mangle]
+pub extern "C" fn uniq_engine_dispatch_click(
+    ptr: *mut UniqEngine,
+    x: c_float,
+    y: c_float,
+) -> *mut c_char {
+    let Some(engine) = engine_ptr(ptr) else {
+        return ptr::null_mut();
+    };
+    match engine.dispatch_click(x, y) {
+        Some(url) => string_to_c(&url),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Navigation requested by JS (`location.href = ...`), if any.
+/// Heap-allocated; free with `uniq_engine_free_string`. Returns null
+/// when no navigation is pending (or the handle is null).
+#[no_mangle]
+pub extern "C" fn uniq_engine_pending_navigation(ptr: *mut UniqEngine) -> *mut c_char {
+    let Some(engine) = engine_ptr(ptr) else {
+        return ptr::null_mut();
+    };
+    match engine.pending_navigation() {
+        Some(url) => string_to_c(&url),
+        None => ptr::null_mut(),
+    }
 }
 
 /// Load a font (TTF/OTF bytes) for text measurement and rendering.
@@ -368,6 +431,87 @@ pub extern "system" fn Java_com_uniq_engine_Engine_nativeLoadHtml<'local>(
         Ok(())
     })
     .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `nativeLoadUrl(long handle, String url) -> int` (0 ok, -1 error)
+#[no_mangle]
+pub extern "system" fn Java_com_uniq_engine_Engine_nativeLoadUrl<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    url: JString<'local>,
+) -> jint {
+    env.with_env(|env| -> jni::errors::Result<jint> {
+        let Some(engine) = jni_engine(handle) else {
+            return Ok(-1);
+        };
+        let url = url.try_to_string(env).unwrap_or_default();
+        Ok(match engine.load_url(&url) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        })
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `nativePump(long handle, long ms)` — run due JS timers for up to `ms`
+/// milliseconds, then re-lay out.
+#[no_mangle]
+pub extern "system" fn Java_com_uniq_engine_Engine_nativePump<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    ms: jlong,
+) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        if let Some(engine) = jni_engine(handle) {
+            engine.pump_timers(ms.max(0) as u64);
+        }
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// `nativeDispatchClick(long handle, float x, float y) -> String`
+/// (null if no link at that point)
+#[no_mangle]
+pub extern "system" fn Java_com_uniq_engine_Engine_nativeDispatchClick<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    x: jfloat,
+    y: jfloat,
+) -> JString<'local> {
+    env.with_env(|env| -> jni::errors::Result<JString<'local>> {
+        let Some(engine) = jni_engine(handle) else {
+            return Ok(JString::default());
+        };
+        match engine.dispatch_click(x, y) {
+            Some(url) => Ok(env.new_string(url)?),
+            None => Ok(JString::default()),
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// `nativePendingNavigation(long handle) -> String`
+/// (null when no navigation is pending)
+#[no_mangle]
+pub extern "system" fn Java_com_uniq_engine_Engine_nativePendingNavigation<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> JString<'local> {
+    env.with_env(|env| -> jni::errors::Result<JString<'local>> {
+        let Some(engine) = jni_engine(handle) else {
+            return Ok(JString::default());
+        };
+        match engine.pending_navigation() {
+            Some(url) => Ok(env.new_string(url)?),
+            None => Ok(JString::default()),
+        }
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
 }
 
 /// `nativeSetFont(long handle, byte[] fontData) -> int` (0 ok, -1 error)
