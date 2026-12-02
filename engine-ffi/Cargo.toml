@@ -1,0 +1,16 @@
+[package]
+name = "uniq-engine-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "Thin C ABI + JNI embedding API for the Uniq engine (no browser code)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "uniq_engine_ffi"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+uniq-engine = { path = "../engine" }
+jni = "0.22"
+libc = "0.2"

@@ -1,0 +1,29 @@
+[package]
+name = "uniq-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Uniq browser engine core: HTML parsing (html5ever), CSS (cssparser/selectors), block layout, software rendering (tiny-skia), JS (Boa)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "uniq_engine"
+path = "src/lib.rs"
+
+[features]
+default = ["js"]
+# JavaScript via Boa. Disable with --no-default-features for a faster check.
+js = ["dep:boa_engine"]
+
+[dependencies]
+# --- Reused engine components (see THIRD_PARTY_NOTICES.md) ---
+html5ever = "0.40"      # Servo HTML parser (DOM)
+markup5ever = "0.40"    # shared markup types (QualName, Attribute)
+cssparser = "0.38"      # Servo CSS tokenizer/parser
+selectors = "0.43"      # Servo selector parser + specificity
+precomputed-hash = "0.1" # hash trait required by the selectors crate
+tiny-skia = "0.12"      # software rasterizer
+fontdue = "0.9"         # pure-Rust font rasterization
+url = "2.5"             # URL parsing/resolution
+tendril = "0.5"         # string buffers used by html5ever
+
+boa_engine = { version = "0.22", optional = true }

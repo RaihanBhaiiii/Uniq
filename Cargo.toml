@@ -1,0 +1,11 @@
+[workspace]
+members = ["engine", "engine-ffi", "render"]
+resolver = "2"
+
+# Keep the shipped .so small: size-optimised, stripped, no unwinding across FFI.
+[profile.release]
+opt-level = "s"
+strip = "symbols"
+panic = "abort"
+lto = "thin"
+codegen-units = 1
