@@ -13,20 +13,26 @@ use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, 
 use crate::css::Rgba;
 use crate::css::{Overflow, Visibility};
 use crate::layout::{BoxRef, InlineContent, MediaKind};
+use crate::media::VideoFrame;
 
 /// Paint the layout tree into a new pixmap of the viewport size.
 /// `scroll_y` is the document-space offset of the viewport top.
+/// `media_frame`, when given, is called with a `<video>` element's
+/// resolved `src` and returns its current decoded frame, if any —
+/// that is how real video frames get painted instead of the
+/// placeholder.
 pub fn render_to_pixmap(
     root: &BoxRef,
     viewport_width: u32,
     viewport_height: u32,
     scroll_y: f32,
     font: Option<&fontdue::Font>,
+    media_frame: Option<&dyn Fn(&str) -> Option<VideoFrame>>,
 ) -> Pixmap {
     let mut pixmap = Pixmap::new(viewport_width.max(1), viewport_height.max(1))
         .unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap"));
     pixmap.fill(Color::from_rgba8(255, 255, 255, 255));
-    paint_box(root, &mut pixmap, scroll_y, font, false);
+    paint_box(root, &mut pixmap, scroll_y, font, false, media_frame);
     pixmap
 }
 
@@ -36,6 +42,7 @@ fn paint_box(
     scroll_y: f32,
     font: Option<&fontdue::Font>,
     parent_fixed: bool,
+    media_frame: Option<&dyn Fn(&str) -> Option<VideoFrame>>,
 ) {
     let b = b.borrow();
     let style = &b.style;
@@ -190,15 +197,20 @@ fn paint_box(
                 width,
                 height,
                 kind,
+                src,
                 ..
             } => {
-                draw_media(pixmap, *x, *y - scroll, *width, *height, *kind, font);
+                let frame = match (kind, media_frame) {
+                    (MediaKind::Video, Some(lookup)) => lookup(src),
+                    _ => None,
+                };
+                draw_media(pixmap, *x, *y - scroll, *width, *height, *kind, frame, font);
             }
         }
     }
 
     for child in &b.children {
-        paint_box(child, pixmap, scroll_y, font, fixed);
+        paint_box(child, pixmap, scroll_y, font, fixed, media_frame);
     }
 
     let _ = Overflow::Visible; // overflow clipping is not implemented yet
@@ -270,10 +282,10 @@ fn scale_pixmap(src: &Pixmap, tw: u32, th: u32) -> Pixmap {
     out
 }
 
-/// Draw a `<video>` / `<audio>` placeholder: a dark box with a play
-/// triangle (video) or a control bar (audio). This is honest chrome for
-/// a media element with no decoder — playback itself needs a platform
-/// backend (see `media.rs`).
+/// Draw a `<video>` / `<audio>` element. When a decoded video `frame`
+/// is available it is painted, scaled to the element box (that is how
+/// real playback shows up); otherwise the honest placeholder is drawn
+/// (dark box + play triangle, no fake frame).
 fn draw_media(
     pixmap: &mut Pixmap,
     x: f32,
@@ -281,8 +293,36 @@ fn draw_media(
     width: f32,
     height: f32,
     kind: MediaKind,
+    frame: Option<VideoFrame>,
     font: Option<&fontdue::Font>,
 ) {
+    if let (MediaKind::Video, Some(frame)) = (kind, frame) {
+        if frame.width > 0 && frame.height > 0 && !frame.rgba.is_empty() {
+            let src_size =
+                tiny_skia::IntSize::from_wh(frame.width, frame.height);
+            if let Some(size) = src_size {
+                if let Some(src) = Pixmap::from_vec(frame.rgba, size) {
+                    let tw = width.round().max(1.0) as u32;
+                    let th = height.round().max(1.0) as u32;
+                    let scaled = if src.width() == tw && src.height() == th {
+                        src
+                    } else {
+                        scale_pixmap(&src, tw, th)
+                    };
+                    let paint = PixmapPaint::default();
+                    pixmap.draw_pixmap(
+                        x.round() as i32,
+                        y.round() as i32,
+                        scaled.as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        None,
+                    );
+                    return;
+                }
+            }
+        }
+    }
     match kind {
         MediaKind::Video => {
             fill_rect(pixmap, x, y, width, height, Rgba(0, 0, 0, 255));
@@ -305,7 +345,7 @@ fn draw_media(
                 draw_text(
                     pixmap,
                     f,
-                    "VIDEO — no decoder in this engine",
+                    "VIDEO",
                     x + 6.0,
                     y + height - 18.0,
                     11.0,

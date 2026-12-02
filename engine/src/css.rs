@@ -170,8 +170,16 @@ pub fn parse_selector_list(text: &str) -> Option<Vec<Selector<UniqSelectorImpl>>
 // ---------------------------------------------------------------------------
 
 /// Does this (already parsed) selector match this element?
+///
+/// NOTE: do NOT use `selector.iter()` here — `SelectorIter` stops at
+/// the first combinator (it is designed for `next_sequence()`), so
+/// collecting it yields only the rightmost compound and every
+/// descendant/child/sibling selector would match as if it were just
+/// its rightmost part (`#col div` would match `#col` itself). The raw
+/// match-order slice is the full component list, rightmost first.
 pub fn matches_selector(selector: &Selector<UniqSelectorImpl>, node: &Handle) -> bool {
-    let comps: Vec<&Component<UniqSelectorImpl>> = selector.iter().collect();
+    let comps: Vec<&Component<UniqSelectorImpl>> =
+        selector.iter_raw_match_order().collect();
     match_from(&comps, 0, node)
 }
 
@@ -1470,6 +1478,33 @@ pub enum Display {
     None,
     Flex,
     Grid,
+    Table,
+    TableRowGroup,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRow,
+    TableCell,
+    TableColumnGroup,
+    TableColumn,
+    TableCaption,
+    InlineTable,
+}
+
+/// `float: left | right | none`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
+}
+
+/// `clear: none | left | right | both`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clear {
+    None,
+    Left,
+    Right,
+    Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1639,6 +1674,10 @@ pub struct ComputedStyle {
     pub grid_row_end: Option<i32>,
     pub grid_row_span: i32,
     pub grid_auto_flow: GridAutoFlow,
+    /// `float` — not inherited; `None` unless a rule sets it.
+    pub float: Float,
+    /// `clear` — not inherited; `None` unless a rule sets it.
+    pub clear: Clear,
     /// CSS custom properties (`--*`), inherited from the parent.
     pub vars: HashMap<String, String>,
 }
@@ -1700,6 +1739,8 @@ impl ComputedStyle {
             grid_row_end: None,
             grid_row_span: 1,
             grid_auto_flow: GridAutoFlow::Row,
+            float: Float::None,
+            clear: Clear::None,
             vars: HashMap::new(),
         }
     }
@@ -1760,6 +1801,8 @@ impl ComputedStyle {
             grid_row_end: None,
             grid_row_span: 1,
             grid_auto_flow: GridAutoFlow::Row,
+            float: Float::None,
+            clear: Clear::None,
             vars: parent.vars.clone(),
         };
         // `line-height` inherits as a factor in real CSS; we keep the
@@ -1796,12 +1839,25 @@ fn apply_ua_defaults(style: &mut ComputedStyle, tag: &str) {
     }
     let block_tags = [
         "html", "body", "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li",
-        "section", "article", "header", "footer", "nav", "main", "aside", "form", "table",
-        "thead", "tbody", "tfoot", "blockquote", "pre", "figure", "figcaption", "hr",
-        "details", "summary", "caption", "address", "fieldset", "legend",
+        "dl", "dt", "dd", "section", "article", "header", "footer", "nav", "main", "aside",
+        "form", "blockquote", "pre", "figure", "figcaption", "hr", "details", "summary",
+        "address", "fieldset", "legend", "center", "menu", "search", "hgroup", "marquee",
     ];
     if block_tags.contains(&tag) {
         style.display = Display::Block;
+    }
+    // Tables get their real table displays (laid out by layout_table).
+    match tag {
+        "table" => style.display = Display::Table,
+        "thead" => style.display = Display::TableHeaderGroup,
+        "tbody" => style.display = Display::TableRowGroup,
+        "tfoot" => style.display = Display::TableFooterGroup,
+        "tr" => style.display = Display::TableRow,
+        "td" | "th" => style.display = Display::TableCell,
+        "caption" => style.display = Display::TableCaption,
+        "colgroup" => style.display = Display::TableColumnGroup,
+        "col" => style.display = Display::TableColumn,
+        _ => {}
     }
     match tag {
         "h1" => {
@@ -1854,15 +1910,8 @@ fn apply_ua_defaults(style: &mut ComputedStyle, tag: &str) {
         "pre" | "code" => {}
         "img" | "video" | "canvas" | "svg" | "audio" | "input" | "select" | "textarea"
         | "button" => style.display = Display::Inline,
-        // Tables: rows are flex rows, cells are flex items — the
-        // simplest table layout that actually lines columns up.
-        "tr" => {
-            style.display = Display::Flex;
-            style.flex_direction = FlexDirection::Row;
-        }
+        // Table cells: a little padding like browsers; `th` is bold.
         "td" | "th" => {
-            style.display = Display::Block;
-            style.flex_grow = 1.0;
             style.padding = [
                 Length::Px(1.0),
                 Length::Px(1.0),
@@ -1897,15 +1946,36 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, value: &str, ctx: &S
     match name {
         "display" => {
             style.display = match value.trim().to_ascii_lowercase().as_str() {
-                "block" | "inline-block" | "list-item" | "table" | "table-row-group"
-                | "table-header-group" | "table-footer-group" | "table-cell" | "contents" => {
-                    Display::Block
-                }
+                "block" | "inline-block" | "list-item" | "contents" => Display::Block,
                 "flex" | "inline-flex" => Display::Flex,
                 "grid" | "inline-grid" => Display::Grid,
-                "table-row" => Display::Flex,
+                "table" => Display::Table,
+                "inline-table" => Display::InlineTable,
+                "table-row-group" => Display::TableRowGroup,
+                "table-header-group" => Display::TableHeaderGroup,
+                "table-footer-group" => Display::TableFooterGroup,
+                "table-row" => Display::TableRow,
+                "table-cell" => Display::TableCell,
+                "table-column-group" => Display::TableColumnGroup,
+                "table-column" => Display::TableColumn,
+                "table-caption" => Display::TableCaption,
                 "none" => Display::None,
                 _ => Display::Inline,
+            }
+        }
+        "float" => {
+            style.float = match value.trim().to_ascii_lowercase().as_str() {
+                "left" => Float::Left,
+                "right" => Float::Right,
+                _ => Float::None,
+            }
+        }
+        "clear" => {
+            style.clear = match value.trim().to_ascii_lowercase().as_str() {
+                "left" => Clear::Left,
+                "right" => Clear::Right,
+                "both" => Clear::Both,
+                _ => Clear::None,
             }
         }
         "color" => {

@@ -35,6 +35,10 @@ struct Args {
     out: String,
     scroll: f32,
     wait_ms: u64,
+    /// Extra captures: after load, pump timers to each of these
+    /// cumulative times (ms) and write `<out-stem>-<ms>.png` per shot.
+    /// Used to verify video frames actually advance over time.
+    shots: Vec<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -46,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         out: "out.png".to_string(),
         scroll: 0.0,
         wait_ms: 0,
+        shots: Vec::new(),
     };
     let mut it = env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -57,6 +62,19 @@ fn parse_args() -> Result<Args, String> {
                 args.wait_ms = next_value(&mut it, "--wait")?
                     .parse::<u64>()
                     .map_err(|_| "--wait needs a number of milliseconds".to_string())?
+            }
+            "--shots" => {
+                let raw = next_value(&mut it, "--shots")?;
+                let mut times: Vec<u64> = Vec::new();
+                for part in raw.split(',') {
+                    let t = part
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| "--shots needs comma-separated milliseconds".to_string())?;
+                    times.push(t);
+                }
+                times.sort_unstable();
+                args.shots = times;
             }
             "--font" => args.font = Some(next_value(&mut it, "--font")?),
             "--out" => args.out = next_value(&mut it, "--out")?,
@@ -92,7 +110,7 @@ fn next_float(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<f32, 
 fn print_usage() {
     eprintln!(
         "usage: uniq-render [--width 800] [--height 600] [--font /path/to/font.ttf]\n\
-         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[--out out.png] [--scroll 0] [--wait 0] <url | path-to-html-file>"
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20[--out out.png] [--scroll 0] [--wait 0] [--shots 0,500,1500] <url | path-to-html-file>"
     );
 }
 
@@ -165,6 +183,54 @@ fn main() -> ExitCode {
     }
     if args.scroll != 0.0 {
         engine.scroll_to(args.scroll);
+    }
+
+    // Media status (video currentTime / duration / paused).
+    fn print_media(engine: &Engine) {
+        for m in engine.media_info() {
+            println!(
+                "media: src={} current_time={:.2} duration={} paused={} playable={}",
+                if m.current_src.is_empty() {
+                    "(none)"
+                } else {
+                    &m.current_src
+                },
+                m.current_time,
+                match m.duration {
+                    Some(d) => format!("{d:.2}"),
+                    None => "NaN".to_string(),
+                },
+                m.paused,
+                m.playable
+            );
+        }
+    }
+    print_media(&engine);
+
+    if !args.shots.is_empty() {
+        let stem = args.out.strip_suffix(".png").unwrap_or(&args.out);
+        let mut prev = 0u64;
+        for t in &args.shots {
+            if *t > prev {
+                engine.pump_timers(t - prev);
+            }
+            prev = *t;
+            print_media(&engine);
+            let png = match engine.render_png() {
+                Some(p) => p,
+                None => {
+                    eprintln!("render failed: no document");
+                    return ExitCode::from(1);
+                }
+            };
+            let path = format!("{stem}-{t}.png");
+            if let Err(e) = fs::write(&path, &png) {
+                eprintln!("write {path} failed: {e}");
+                return ExitCode::from(1);
+            }
+            let painted = non_white_fraction(&engine.render_rgba());
+            println!("shot {t}ms: painted {:.1}% png: {path} ({} bytes)", painted * 100.0, png.len());
+        }
     }
 
     let title = engine.title();

@@ -330,6 +330,116 @@ impl Fetcher {
             body: body_bytes,
         })
     }
+
+    /// Fetch several URLs in parallel (up to 8 at a time), returning
+    /// results in the SAME order as `urls` so the caller can apply
+    /// stylesheets/scripts/images in document order.
+    ///
+    /// Each worker thread gets its own clone of the ureq agent (cheap:
+    /// clones share the connection pool, and `Agent` is `Send`). The
+    /// 30 s global timeout still applies per request, so one slow URL
+    /// never blocks the others. Cookies are read from the jar before
+    /// spawning and `Set-Cookie` headers are merged back into the jar
+    /// after joining, so no two threads touch the jar at once.
+    pub fn get_many(&mut self, urls: &[String]) -> Vec<Result<FetchResponse, String>> {
+        const MAX_CONCURRENT: usize = 8;
+        let mut results: Vec<Result<FetchResponse, String>> =
+            Vec::with_capacity(urls.len());
+        if urls.is_empty() {
+            return results;
+        }
+        // Snapshot the Cookie header for each URL up front: the jar is
+        // only touched on this thread.
+        let cookies: Vec<Option<String>> = urls
+            .iter()
+            .map(|u| {
+                Url::parse(u)
+                    .ok()
+                    .and_then(|parsed| self.jar.header_for(&parsed))
+            })
+            .collect();
+        let agent = self.agent.clone();
+
+        for (chunk_idx, chunk) in urls.chunks(MAX_CONCURRENT).enumerate() {
+            let chunk_start = chunk_idx * MAX_CONCURRENT;
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for (i, url) in chunk.iter().enumerate() {
+                    let worker_agent = agent.clone();
+                    let url = url.clone();
+                    let cookie = cookies[chunk_start + i].clone();
+                    handles.push(s.spawn(move || {
+                        fetch_one(&worker_agent, &url, cookie.as_deref())
+                    }));
+                }
+                // Join in spawn order so results stay in input order.
+                for h in handles {
+                    match h.join() {
+                        Ok(r) => results.push(r),
+                        Err(_) => {
+                            results.push(Err("fetch thread panicked".to_string()))
+                        }
+                    }
+                }
+            });
+        }
+
+        // Merge Set-Cookie from every response back into the jar
+        // (dedupe via CookieJar::set, same as the serial path).
+        for r in &results {
+            if let Ok(resp) = r {
+                if let Ok(final_url) = Url::parse(&resp.url) {
+                    self.jar.store_from_headers(&resp.headers, &final_url);
+                }
+            }
+        }
+        results
+    }
+}
+
+/// One GET with an explicit agent + pre-read Cookie header. Shared by
+/// `get_many`'s worker threads; the serial `request` path keeps its own
+/// logic (and jar access) untouched.
+fn fetch_one(
+    agent: &ureq::Agent,
+    url: &str,
+    cookie: Option<&str>,
+) -> Result<FetchResponse, String> {
+    let _parsed = Url::parse(url).map_err(|e| format!("bad url {url}: {e}"))?;
+    let mut builder = ureq::http::Request::builder()
+        .method(ureq::http::Method::GET)
+        .uri(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "*/*")
+        .header("Accept-Language", "en-US,en;q=0.9");
+    if let Some(c) = cookie {
+        builder = builder.header("Cookie", c);
+    }
+    let request = builder
+        .body(Vec::<u8>::new())
+        .map_err(|e| format!("bad request {url}: {e}"))?;
+    let mut response = agent
+        .run(request)
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    let status = response.status().as_u16();
+    let mut resp_headers: Vec<(String, String)> = Vec::new();
+    for (name, value) in response.headers() {
+        resp_headers.push((
+            name.to_string(),
+            value.to_str().unwrap_or("").to_string(),
+        ));
+    }
+    let final_url = response.get_uri().to_string();
+    let body_bytes = response
+        .body_mut()
+        .read_to_vec()
+        .map_err(|e| format!("read body {url}: {e}"))?;
+    Ok(FetchResponse {
+        url: final_url,
+        status,
+        headers: resp_headers,
+        body: body_bytes,
+    })
 }
 
 /// Split a `Cookie:` header value into (name, value) pairs.
@@ -352,4 +462,140 @@ pub fn default_headers_for(url: &str) -> HashMap<String, String> {
         h.insert("Origin".to_string(), u.origin().ascii_serialization());
     }
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    /// Tiny local HTTP server on 127.0.0.1 (ephemeral port). Accepts
+    /// `expected` connections, one handler thread each, so the 200 ms
+    /// delay per path overlaps instead of serializing. Each response
+    /// body is `<path>|cookie=<Cookie header received>`; `/set-cookie`
+    /// also sets a cookie. Returns the base URL + the accept-loop
+    /// handle (join it after the fetches finish).
+    fn spawn_test_server(expected: usize) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(expected) {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                std::thread::spawn(move || {
+                    // Read the request up to the blank line.
+                    let mut buf = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        match stream.read(&mut byte) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                buf.push(byte[0]);
+                                if buf.ends_with(b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).into_owned();
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let cookie = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string())
+                        .unwrap_or_default();
+                    // Simulate a slow subresource: sequential fetching
+                    // of 4 paths would take ~800 ms.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let body = format!("{path}|cookie={cookie}");
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        body.len()
+                    );
+                    if path == "/set-cookie" {
+                        resp.push_str("Set-Cookie: parallel-test=choc; Path=/\r\n");
+                    }
+                    resp.push_str("\r\n");
+                    resp.push_str(&body);
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn get_many_fetches_in_parallel_in_order() {
+        let (base, server) = spawn_test_server(4);
+        let mut fetcher = Fetcher::new();
+        // Pre-seed a cookie; the server echoes it back in every body.
+        let seed_url = Url::parse(&format!("{base}/")).unwrap();
+        fetcher
+            .jar
+            .set_document_cookie("session=abc; Path=/", &seed_url);
+
+        let paths = ["/one", "/two", "/set-cookie", "/four"];
+        let urls: Vec<String> =
+            paths.iter().map(|p| format!("{base}{p}")).collect();
+        let start = Instant::now();
+        let results = fetcher.get_many(&urls);
+        let elapsed = start.elapsed();
+        server.join().expect("server thread panicked");
+
+        assert_eq!(results.len(), 4);
+        for (i, path) in paths.iter().enumerate() {
+            let resp = results[i]
+                .as_ref()
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(resp.is_ok(), "{path}: status {}", resp.status);
+            assert!(
+                resp.text().starts_with(path),
+                "body out of order: {}",
+                resp.text()
+            );
+            assert!(
+                resp.text().contains("session=abc"),
+                "pre-seeded cookie not sent: {}",
+                resp.text()
+            );
+        }
+        // 4 x 200 ms sequential would be ~800 ms; parallel must be
+        // well under that.
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "get_many too slow (not parallel?): {elapsed:?}"
+        );
+        // Cookie set by /set-cookie is in the jar afterwards.
+        assert!(
+            fetcher
+                .jar
+                .document_cookie(&seed_url)
+                .contains("parallel-test=choc"),
+            "Set-Cookie from parallel fetch not merged into jar"
+        );
+    }
+
+    #[test]
+    fn get_many_empty_and_bad_url() {
+        let mut fetcher = Fetcher::new();
+        assert!(fetcher.get_many(&[]).is_empty());
+        let results = fetcher.get_many(&[
+            "not a url".to_string(),
+            "http://127.0.0.1:1/".to_string(),
+        ]);
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is_err(), "bad url should be Err");
+        assert!(results[1].is_err(), "refused connection should be Err");
+    }
 }

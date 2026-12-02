@@ -19,10 +19,12 @@ pub mod media;
 pub mod net;
 pub mod render;
 pub mod storage;
+pub mod video;
 #[cfg(feature = "js")]
 pub mod js;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -128,6 +130,12 @@ impl Engine {
     /// A new engine with an 800×600 viewport and no font (text is laid out
     /// with estimated widths and not drawn until a font is set).
     pub fn new() -> Self {
+        let fetcher = Rc::new(RefCell::new(Fetcher::new()));
+        let storage = Rc::new(RefCell::new(Storage::new()));
+        let media = Rc::new(MediaRegistry::new());
+        // The built-in software video decoder fetches media bytes
+        // through the engine's HTTP client.
+        media.set_fetcher(fetcher.clone());
         Engine {
             document: None,
             embedded_sheets: Vec::new(),
@@ -137,9 +145,9 @@ impl Engine {
             viewport_height: 600.0,
             scroll_y: 0.0,
             base_url: None,
-            fetcher: Rc::new(RefCell::new(Fetcher::new())),
-            storage: Rc::new(RefCell::new(Storage::new())),
-            media: Rc::new(MediaRegistry::new()),
+            fetcher,
+            storage,
+            media,
             images: ImageCache::new(),
             load_errors: Vec::new(),
             js_errors: Vec::new(),
@@ -195,12 +203,19 @@ impl Engine {
         self.media.backend_name()
     }
 
+    /// Snapshot of every `<video>` / `<audio>` element's playback
+    /// state (src, current time, duration, paused).
+    pub fn media_info(&self) -> Vec<media::MediaState> {
+        self.media.media_elements()
+    }
+
     /// Load an HTML document. Runs `<script>` blocks (no `src`) when the
     /// `js` feature is on, fires `DOMContentLoaded` then `load`, then
     /// lays out.
     pub fn load_html(&mut self, html: &[u8], base_url: &str) {
         let doc = dom::parse_html(html);
         self.base_url = Url::parse(base_url).ok();
+        self.media.set_base_url(self.base_url.clone());
         self.document = Some(doc.clone());
         self.scroll_y = 0.0;
         self.load_errors.clear();
@@ -241,6 +256,7 @@ impl Engine {
         let final_url = resp.url.clone();
         let doc = dom::parse_html(&resp.body);
         self.base_url = Url::parse(&final_url).ok();
+        self.media.set_base_url(self.base_url.clone());
         self.document = Some(doc.clone());
         self.scroll_y = 0.0;
         self.embedded_sheets.clear();
@@ -248,9 +264,12 @@ impl Engine {
         self.js_errors.clear();
         self.init_js(&doc);
 
-        // Stylesheets first — layout depends on them.
-        for sheet_url in self.link_stylesheets() {
-            match self.fetcher.borrow_mut().get(&sheet_url) {
+        // Stylesheets first — layout depends on them. Fetched in
+        // parallel, applied in document order.
+        let sheet_urls = self.link_stylesheets();
+        let sheet_results = self.fetcher.borrow_mut().get_many(&sheet_urls);
+        for (sheet_url, result) in sheet_urls.iter().zip(sheet_results) {
+            match result {
                 Ok(r) if r.is_ok() => {
                     self.embedded_sheets.push(StyleSheet::parse(&r.text()));
                 }
@@ -261,7 +280,9 @@ impl Engine {
             }
         }
         // Images: fetch + decode now so layout/paint can use them.
-        // `data:` URIs are decoded inline, never fetched.
+        // `data:` URIs are decoded inline, never fetched. The rest are
+        // fetched in parallel, decoded in document order.
+        let mut http_imgs: Vec<String> = Vec::new();
         for img_url in self.image_sources() {
             if let Some(data) = img_url.strip_prefix("data:image/") {
                 if let Some((meta, payload)) = data.split_once(',') {
@@ -281,7 +302,11 @@ impl Engine {
                 }
                 continue;
             }
-            match self.fetcher.borrow_mut().get(&img_url) {
+            http_imgs.push(img_url);
+        }
+        let img_results = self.fetcher.borrow_mut().get_many(&http_imgs);
+        for (img_url, result) in http_imgs.iter().zip(img_results) {
+            match result {
                 Ok(r) if r.is_ok() => {
                     if let Err(e) = self.images.insert(&img_url, &r.body) {
                         self.load_errors.push(format!("{img_url}: {e}"));
@@ -295,25 +320,42 @@ impl Engine {
         }
         self.relayout();
 
-        // Scripts in document order (inline + external).
+        // Scripts in document order (inline + external). External
+        // scripts are pre-fetched in parallel; execution stays in
+        // document order.
         #[cfg(feature = "js")]
         {
-            for script in extract_scripts(&doc) {
+            let scripts = extract_scripts(&doc);
+            let ext_urls: Vec<String> = scripts
+                .iter()
+                .filter_map(|s| match s {
+                    ScriptSource::External(src) => Some(self.resolve_url(src)),
+                    ScriptSource::Inline(_) => None,
+                })
+                .collect();
+            let ext_results = self.fetcher.borrow_mut().get_many(&ext_urls);
+            let mut fetched: HashMap<String, Result<net::FetchResponse, String>> =
+                HashMap::new();
+            for (url, result) in ext_urls.into_iter().zip(ext_results) {
+                fetched.insert(url, result);
+            }
+            for script in scripts {
                 let code = match script {
                     ScriptSource::Inline(code) => Some(code),
                     ScriptSource::External(src) => {
                         let resolved = self.resolve_url(&src);
-                        match self.fetcher.borrow_mut().get(&resolved) {
-                            Ok(r) if r.is_ok() => Some(r.text()),
-                            Ok(r) => {
+                        match fetched.remove(&resolved) {
+                            Some(Ok(r)) if r.is_ok() => Some(r.text()),
+                            Some(Ok(r)) => {
                                 self.load_errors
                                     .push(format!("{resolved}: HTTP {}", r.status));
                                 None
                             }
-                            Err(e) => {
+                            Some(Err(e)) => {
                                 self.load_errors.push(format!("{resolved}: {e}"));
                                 None
                             }
+                            None => None,
                         }
                     }
                 };
@@ -472,6 +514,31 @@ impl Engine {
             .scroll_y
             .clamp(0.0, (tree.content_height - self.viewport_height).max(0.0));
         self.layout_tree = Some(tree);
+        #[cfg(feature = "js")]
+        self.check_intersections_now();
+    }
+
+    /// Run pending IntersectionObserver checks with real laid-out
+    /// rects (viewport-relative). Called after relayout and after
+    /// scrolling; the JS layer's best-effort check (no positions,
+    /// during eval/pump) runs first and is corrected here.
+    #[cfg(feature = "js")]
+    fn check_intersections_now(&mut self) {
+        let (Some(js), Some(tree)) = (&mut self.js, &self.layout_tree) else {
+            return;
+        };
+        let root = tree.root.clone();
+        let scroll_y = self.scroll_y;
+        let viewport = (self.viewport_width, self.viewport_height);
+        let mut rect_of = |handle: &Handle| -> Option<(f32, f32, f32, f32)> {
+            find_box(&root, handle).map(|b| {
+                let b = b.borrow();
+                let (w, h) = b.border_box_size();
+                let y = if b.fixed { b.y } else { b.y - scroll_y };
+                (b.x, y, w, h)
+            })
+        };
+        js.check_intersections(&mut rect_of, viewport);
     }
 
     /// Total content height in CSS pixels.
@@ -486,6 +553,8 @@ impl Engine {
     pub fn scroll_to(&mut self, y: f32) {
         let max = (self.content_height() - self.viewport_height).max(0.0);
         self.scroll_y = y.clamp(0.0, max);
+        #[cfg(feature = "js")]
+        self.check_intersections_now();
     }
 
     pub fn scroll_y(&self) -> f32 {
@@ -495,17 +564,22 @@ impl Engine {
     /// Render the current viewport to premultiplied RGBA bytes
     /// (`width × height × 4`). Premultiplied is what Android `Bitmap`
     /// expects; PNG output (via `render_png`) is un-premultiplied.
+    /// Video elements paint their current decoded frame when the media
+    /// backend has one.
     pub fn render_rgba(&self) -> Vec<u8> {
         let w = self.viewport_width as u32;
         let h = self.viewport_height as u32;
         match &self.layout_tree {
             Some(tree) => {
+                let media = self.media.clone();
+                let lookup = move |src: &str| media.frame_for_src(src);
                 let pixmap = render::render_to_pixmap(
                     &tree.root,
                     w,
                     h,
                     self.scroll_y,
                     self.font.as_ref(),
+                    Some(&lookup),
                 );
                 pixmap.data().to_vec()
             }
@@ -519,12 +593,15 @@ impl Engine {
         let w = self.viewport_width as u32;
         let h = self.viewport_height as u32;
         let tree = self.layout_tree.as_ref()?;
+        let media = self.media.clone();
+        let lookup = move |src: &str| media.frame_for_src(src);
         let pixmap = render::render_to_pixmap(
             &tree.root,
             w,
             h,
             self.scroll_y,
             self.font.as_ref(),
+            Some(&lookup),
         );
         pixmap.encode_png().ok()
     }
@@ -624,6 +701,23 @@ impl Engine {
 }
 
 /// Collect the text of every inline `<style>` block, in document order.
+/// Find the laid-out box for a DOM node (first match, depth-first).
+/// Used by the IntersectionObserver embedder hook in `relayout`.
+fn find_box(root: &layout::BoxRef, node: &Handle) -> Option<layout::BoxRef> {
+    let b = root.borrow();
+    if let Some(n) = &b.node {
+        if Rc::ptr_eq(n, node) {
+            return Some(root.clone());
+        }
+    }
+    for child in &b.children {
+        if let Some(found) = find_box(child, node) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn extract_styles(doc: &Handle) -> Vec<StyleSheet> {
     dom::all_elements(doc)
         .into_iter()

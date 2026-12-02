@@ -1,6 +1,6 @@
 [package]
 name = "uniq-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Uniq browser engine core: HTML parsing (html5ever), CSS (cssparser/selectors), flex/grid layout, software rendering (tiny-skia), JS (Boa), networking + cookies + storage"
 license = "MIT OR Apache-2.0"
@@ -28,5 +28,8 @@ tendril = "0.5"         # string buffers used by html5ever
 ureq = { version = "3.5", features = ["rustls", "gzip", "platform-verifier"] } # HTTP(S) fetching; platform-verifier = OS trust store (Android system CAs, corporate proxies) instead of only webpki roots
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] } # image decoding
 base64 = "0.23" # decoding data: URIs for <img>
+mp4 = "0.14"             # progressive MP4 demuxing (video)
+openh264 = { version = "0.4", default-features = false, features = ["decoder"] } # H.264 decoding (Cisco OpenH264 C source bundled in openh264-sys2; no system ffmpeg, no downloads at build time)
+symphonia = { version = "0.5", default-features = false, features = ["aac"] } # AAC audio decoding (pure Rust; the mp4 crate demuxes, symphonia only decodes raw AAC frames)
 
 boa_engine = { version = "0.22", optional = true }

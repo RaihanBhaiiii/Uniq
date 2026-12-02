@@ -28,6 +28,11 @@ pub enum NodeData {
     Document,
     /// Contents of a `<template>` element (a document fragment).
     Fragment,
+    /// The root of an attached shadow tree (`attachShadow`). Lives in
+    /// the host's `shadow_root` field, not in its child list.
+    ShadowRoot {
+        mode: String,
+    },
     Doctype {
         name: StrTendril,
         public_id: StrTendril,
@@ -55,6 +60,9 @@ pub enum NodeData {
 pub struct Node {
     pub parent: RefCell<Option<Handle>>,
     pub children: RefCell<Vec<Handle>>,
+    /// Attached shadow root (`attachShadow`), if any. Shadow children
+    /// are NOT in `children` — see `render_children`.
+    pub shadow_root: RefCell<Option<Handle>>,
     pub data: NodeData,
     /// Last laid-out border-box size (width, height), written by the
     /// layout pass. JS reads it for `offsetWidth` / `offsetHeight`.
@@ -66,6 +74,7 @@ impl Node {
         Rc::new(Node {
             parent: RefCell::new(None),
             children: RefCell::new(Vec::new()),
+            shadow_root: RefCell::new(None),
             data,
             layout_size: RefCell::new(None),
         })
@@ -373,6 +382,7 @@ pub fn attributes(node: &Handle) -> Vec<(String, String)> {
 /// Set (or add) an attribute on an element. Used by the JS bindings.
 pub fn set_attr(node: &Handle, name: &str, value: &str) {
     if let NodeData::Element { attrs, .. } = &node.data {
+        let old = attr(node, name);
         let mut attrs = attrs.borrow_mut();
         if let Some(a) = attrs
             .iter_mut()
@@ -385,15 +395,36 @@ pub fn set_attr(node: &Handle, name: &str, value: &str) {
                 value: StrTendril::from(value),
             });
         }
+        drop(attrs);
+        notify_mutation(&MutationRecord {
+            kind: MutationKind::Attributes,
+            target: node.clone(),
+            attribute_name: Some(name.to_ascii_lowercase()),
+            old_value: old,
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
+        });
     }
 }
 
 /// Remove an attribute from an element, if present.
 pub fn remove_attr(node: &Handle, name: &str) {
     if let NodeData::Element { attrs, .. } = &node.data {
+        let old = attr(node, name);
+        if old.is_none() {
+            return;
+        }
         attrs
             .borrow_mut()
             .retain(|a| !str::eq_ignore_ascii_case(&a.name.local, name));
+        notify_mutation(&MutationRecord {
+            kind: MutationKind::Attributes,
+            target: node.clone(),
+            attribute_name: Some(name.to_ascii_lowercase()),
+            old_value: old,
+            added_nodes: Vec::new(),
+            removed_nodes: Vec::new(),
+        });
     }
 }
 
@@ -440,6 +471,7 @@ pub fn set_text_content(node: &Handle, text: &str) {
     if !is_element(node) {
         return;
     }
+    let removed = children(node);
     node.children.borrow_mut().clear();
     if !text.is_empty() {
         let text_node = Node::new(NodeData::Text {
@@ -448,17 +480,46 @@ pub fn set_text_content(node: &Handle, text: &str) {
         *text_node.parent.borrow_mut() = Some(node.clone());
         node.children.borrow_mut().push(text_node);
     }
+    if !removed.is_empty() {
+        notify_mutation(&MutationRecord {
+            kind: MutationKind::ChildList,
+            target: node.clone(),
+            attribute_name: None,
+            old_value: None,
+            added_nodes: Vec::new(),
+            removed_nodes: removed,
+        });
+    }
 }
 
 /// Append a child element node to a parent element.
 pub fn append_node(parent: &Handle, child: Handle) {
     *child.parent.borrow_mut() = Some(parent.clone());
-    parent.children.borrow_mut().push(child);
+    parent.children.borrow_mut().push(child.clone());
+    notify_mutation(&MutationRecord {
+        kind: MutationKind::ChildList,
+        target: parent.clone(),
+        attribute_name: None,
+        old_value: None,
+        added_nodes: vec![child],
+        removed_nodes: Vec::new(),
+    });
 }
 
 /// Detach a node from its parent (used by `element.remove()`).
 pub fn remove_node(node: &Handle) {
+    let parent = node.parent.borrow().clone();
     remove_from_parent(node);
+    if let Some(parent) = parent {
+        notify_mutation(&MutationRecord {
+            kind: MutationKind::ChildList,
+            target: parent,
+            attribute_name: None,
+            old_value: None,
+            added_nodes: Vec::new(),
+            removed_nodes: vec![node.clone()],
+        });
+    }
 }
 
 /// Insert `child` into `parent` before `before` (or at the end when
@@ -476,10 +537,19 @@ pub fn insert_before_node(parent: &Handle, child: Handle, before: Option<&Handle
                 .iter()
                 .position(|c| Rc::ptr_eq(c, b))
                 .unwrap_or(children.len());
-            children.insert(pos, child);
+            children.insert(pos, child.clone());
         }
-        None => children.push(child),
+        None => children.push(child.clone()),
     }
+    drop(children);
+    notify_mutation(&MutationRecord {
+        kind: MutationKind::ChildList,
+        target: parent.clone(),
+        attribute_name: None,
+        old_value: None,
+        added_nodes: vec![child],
+        removed_nodes: Vec::new(),
+    });
 }
 
 /// Clone a node. `deep` clones the whole subtree; shallow clones only
@@ -498,6 +568,8 @@ pub fn clone_node(node: &Handle, deep: bool) -> Handle {
         }),
         NodeData::Document => Node::new(NodeData::Document),
         NodeData::Fragment => Node::new(NodeData::Fragment),
+        // Shadow roots are not copied by cloneNode (per spec).
+        NodeData::ShadowRoot { .. } => Node::new(NodeData::Fragment),
         NodeData::Doctype {
             name,
             public_id,
@@ -627,4 +699,137 @@ pub fn is_void_element(tag: &str) -> bool {
             | "track"
             | "wbr"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Shadow DOM.
+// ---------------------------------------------------------------------------
+
+/// Attach a shadow root to an element (`element.attachShadow({mode})`).
+/// Returns `None` when the host is not an element or already has a
+/// shadow root (per spec, attaching twice throws).
+pub fn attach_shadow(host: &Handle, mode: &str) -> Option<Handle> {
+    if !is_element(host) {
+        return None;
+    }
+    if host.shadow_root.borrow().is_some() {
+        return None;
+    }
+    let root = Node::new(NodeData::ShadowRoot {
+        mode: mode.to_string(),
+    });
+    *root.parent.borrow_mut() = Some(host.clone());
+    *host.shadow_root.borrow_mut() = Some(root.clone());
+    Some(root)
+}
+
+/// The attached shadow root of an element, if any.
+pub fn shadow_root(host: &Handle) -> Option<Handle> {
+    host.shadow_root.borrow().clone()
+}
+
+/// True when this node is a shadow root.
+pub fn is_shadow_root(node: &Handle) -> bool {
+    matches!(node.data, NodeData::ShadowRoot { .. })
+}
+
+/// The host element of a shadow root, if any.
+pub fn shadow_host(root: &Handle) -> Option<Handle> {
+    if is_shadow_root(root) {
+        parent(root)
+    } else {
+        None
+    }
+}
+
+/// The children that layout/render should use for a node: when the node
+/// has a shadow root, the shadow tree renders *instead of* the light-DOM
+/// children, with `<slot>` elements replaced by their assigned light-DOM
+/// children (default slot = light children with no `slot` attribute;
+/// named slot = light children whose `slot` matches). When there is no
+/// shadow root, this is just `children(node)`.
+/// (Simplification: only element nodes are slottable; text nodes stay in
+/// the light tree and are not distributed into slots.)
+pub fn render_children(node: &Handle) -> Vec<Handle> {
+    let Some(shadow) = shadow_root(node) else {
+        return children(node);
+    };
+    let shadow_kids = children(&shadow);
+    if !shadow_kids
+        .iter()
+        .any(|c| tag_name(c).as_deref() == Some("slot"))
+    {
+        return shadow_kids;
+    }
+    let light = children(node);
+    let mut out: Vec<Handle> = Vec::new();
+    for kid in shadow_kids {
+        if tag_name(&kid).as_deref() == Some("slot") {
+            let name = attr(&kid, "name");
+            let assigned: Vec<Handle> = light
+                .iter()
+                .filter(|c| {
+                    is_element(c) && attr(c, "slot").as_deref() == name.as_deref()
+                })
+                .cloned()
+                .collect();
+            if assigned.is_empty() {
+                // Fallback content: the slot's own children.
+                out.extend(children(&kid));
+            } else {
+                out.extend(assigned);
+            }
+        } else {
+            out.push(kid);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Mutation observation (MutationObserver).
+//
+// The public mutation functions below notify a single registered hook
+// (installed by the JS runtime). Parser insertions do NOT notify — they
+// go through the TreeSink's own append paths, and no observer can exist
+// before the first script runs.
+// ---------------------------------------------------------------------------
+
+/// What kind of DOM change happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MutationKind {
+    ChildList,
+    Attributes,
+    CharacterData,
+}
+
+/// One DOM mutation, in the shape MutationObserver delivers it.
+#[derive(Clone, Debug)]
+pub struct MutationRecord {
+    pub kind: MutationKind,
+    pub target: Handle,
+    pub attribute_name: Option<String>,
+    pub old_value: Option<String>,
+    pub added_nodes: Vec<Handle>,
+    pub removed_nodes: Vec<Handle>,
+}
+
+thread_local! {
+    static MUTATION_HOOK: RefCell<Option<Rc<dyn Fn(&MutationRecord)>>> =
+        RefCell::new(None);
+}
+
+/// Install (or clear, with `None`) the mutation hook. Only the JS
+/// runtime uses this.
+pub fn set_mutation_hook(hook: Option<Rc<dyn Fn(&MutationRecord)>>) {
+    MUTATION_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+/// Deliver one mutation record to the hook, if one is installed.
+pub fn notify_mutation(record: &MutationRecord) {
+    MUTATION_HOOK.with(|h| {
+        if let Some(hook) = h.borrow().as_ref() {
+            hook(record);
+        }
+    });
 }

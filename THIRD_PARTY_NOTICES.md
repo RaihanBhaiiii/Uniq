@@ -20,6 +20,9 @@ local cargo registry on 2026-12-02.
 | URL parsing | `url` 2.5.9 | MIT OR Apache-2.0 | URL parsing/resolution |
 | HTTP fetch | `ureq` 3.5.2 | MIT OR Apache-2.0 | Engine HTTP(S) fetching (`net.rs`) + cookies |
 | Image decoding | `image` 0.25.10 | MIT OR Apache-2.0 | PNG/JPEG/GIF/WebP decoding (`images.rs`) |
+| MP4 demuxing | `mp4` 0.14.0 | MIT | Progressive MP4 parsing for video (`video.rs`) |
+| H.264 decoding | `openh264` 0.4.4, `openh264-sys2` 0.4.4 | BSD-2-Clause | H.264 video decoding (Cisco OpenH264 C source, bundled in the crate and compiled at build time — no system ffmpeg, no downloads) |
+| AAC audio decoding | `symphonia` 0.5.5, `symphonia-core` 0.5.5, `symphonia-codec-aac` 0.5.5 | MPL-2.0 | AAC audio decoding from MP4 (`video.rs`; the `mp4` crate demuxes, symphonia only decodes raw AAC frames) |
 | Base64 | `base64` 0.23.1 | MIT OR Apache-2.0 | Decoding `data:` URIs for `<img>` |
 | JNI bindings | `jni` 0.22.4 | MIT OR Apache-2.0 | Android embedding |
 | C library types | `libc` 0.2.191 | MIT OR Apache-2.0 | `malloc`/`free` in the C ABI |
@@ -32,7 +35,14 @@ Notes:
   their MPL obligations satisfied by attribution here and in
   `Cargo.lock`. If any MPL-licensed crate were ever patched or
   vendored, its source and changes would need to be published
-  alongside.
+  alongside. The same applies to the `symphonia` crates (MPL-2.0),
+  used unmodified for AAC decoding.
+- `openh264` / `openh264-sys2` are BSD-2-Clause: redistribution of
+  the `.so` must retain the copyright notice (see the crates'
+  `LICENSE` files). Note: Cisco's OpenH264 also carries its own
+  patent-license terms for the H.264 codec — see
+  <https://github.com/cisco/openh264#license> before shipping a
+  commercial build.
 - `tiny-skia` is BSD-3-Clause: its copyright notice is in the crate;
   redistribution of the `.so` must retain it (see the crate's
   `LICENSE` file).

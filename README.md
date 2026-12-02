@@ -92,10 +92,14 @@ comments in `engine-ffi/src/lib.rs` for ownership rules. JNI: the
 loadHtml/loadUrl/pump/dispatchClick/pendingNavigation/setFont/
 setViewport/contentHeight/render/renderPng/scrollTo/click/evalJs/title).
 
-Media playback: the engine has `<video>` / `<audio>` state and a
-`MediaBackend` trait, but ships with a no-op backend — `play()` is
-accepted, nothing actually plays. A real backend (Android MediaCodec
-/ ExoPlayer, or a Rust decoder) is installed by the embedder via
+Media playback: the engine ships a built-in software decoder
+(`video.rs`): progressive MP4 files (H.264 video via OpenH264 +
+AAC audio via Symphonia) decode in-engine, so `<video src="...mp4">`
+plays for real — frames are painted and the clock (`currentTime`,
+`duration`, `seek`, `pause`) works, with no platform backend. The
+`MediaBackend` trait is still there for embedders that want a
+platform decoder instead (Android MediaCodec / ExoPlayer, e.g. for
+VP9/AV1 or hardware decoding), installed via
 `MediaRegistry::set_backend`. See
 [What does NOT work yet](#what-does-not-work-yet).
 
@@ -103,10 +107,14 @@ accepted, nothing actually plays. A real backend (Android MediaCodec
 
 ```sh
 cargo check --workspace        # everything, incl. FFI + CLI
-cargo test --workspace         # 18 tests: parse, cascade, flex, grid,
-                               #   @media, vars/calc, images, load_url
-                               #   against a local server, cookies,
-                               #   storage, timers, JS, click, scroll
+cargo test --workspace         # 51 tests: 50 lib/integration tests
+                               # (parse, cascade, flex, grid, @media,
+                               # vars/calc, images, load_url against a
+                               # local server, cookies, storage,
+                               # timers, JS, click, scroll, floats,
+                               # tables, shadow DOM, workers, video
+                               # playback, selector combinators,
+                               # inline whitespace/margins) + 1 doc-test
 cargo test --no-default-features   # fast check without Boa
 cargo run -p uniq-render -- <url-or-file>   # render a page to out.png
 cargo build --release -p uniq-engine-ffi    # libuniq_engine_ffi.so (cdylib)
@@ -132,8 +140,12 @@ thin LTO.
 
 ```sh
 uniq-render [--width 800] [--height 600] [--font /path/to/font.ttf]
-            [--out out.png] [--scroll 0] [--wait 0] <url | path-to-html-file>
+            [--out out.png] [--scroll 0] [--wait 0]
+            [--shots 0,500,1500] <url | path-to-html-file>
 ```
+
+`--shots` captures extra frames at the given times (ms after load)
+as `<out-stem>-<ms>.png`, to prove a video actually advances.
 
 Fetches a page over http/https (or reads a file), runs it through the
 engine — stylesheets, images, scripts, timers included — and writes a
@@ -197,22 +209,30 @@ JS/load error counts, and the PNG path.
 
 ## What does NOT work yet
 
-- **No video/audio playback.** `<video>` / `<audio>` parse, lay out
-  and show a labeled box, and the JS media API (`play/pause/
-  currentTime/volume/…`) works — but there is no decoder in the
-  engine, so nothing actually plays. A real backend needs a platform
-  decoder (Android MediaCodec/ExoPlayer) installed by the embedder.
-  YouTube's video player therefore does not play here.
+- **YouTube's video player does not play (yet).** Direct
+  `<video src="...mp4">` (progressive H.264 + AAC) plays for real —
+  see [Media playback](#media-playback) — but YouTube's player needs
+  MSE/DASH adaptive streaming and usually serves VP9/AV1, neither of
+  which the engine has yet. The built-in decoder also has no audio
+  output device: decoded PCM is handed to the embedder through
+  `MediaBackend::audio_samples()` (on Android: feed it to
+  AudioTrack); the engine itself makes no sound.
 - **YouTube / JS-heavy app shells are partial.** The engine runs the
   scripts and renders what the page's static HTML + JS produce, but
-  big web apps need APIs this engine does not have yet (Shadow DOM,
-  custom elements, `MutationObserver`, `IntersectionObserver`,
-  `Promise`-based APIs beyond `fetch`, `crypto`, `indexedDB`,
-  service workers, `canvas` 2D, WebGL). YouTube serves a JS app shell
-  whose feed is built by those APIs — expect a shell, not a working
-  feed, until those land.
-- No floats, margin collapsing, or table layout (tables get a flex
-  fallback: `tr` → row, `td` → flex item).
+  big web apps need APIs this engine does not have yet (`Promise`-based
+  APIs beyond `fetch`, `crypto`, `indexedDB`, service workers,
+  `canvas` 2D, WebGL). YouTube serves a JS app shell whose feed is
+  built by those APIs — expect a shell, not a working feed, until
+  those land. (Shadow DOM, custom elements, `MutationObserver`,
+  `IntersectionObserver` and dedicated `Worker`s landed in v0.3.0.)
+- **CSS grid track sizing is wrong on complex pages** (`fr` tracks
+  resolve too narrow): on BBC News the hero image and headline render
+  but the headline lands below the image and body stories squeeze
+  into a ~110 px column. Floats exist but do not narrow block boxes
+  (only inline content avoids them); no margin collapsing;
+  `rowspan` / `vertical-align` unsupported; `bgcolor` and `width`
+  attributes on tables are not applied (Hacker News' orange header
+  background and 85% centred table are missing for that reason).
 - No `position: sticky`, no transforms/transitions/animations,
   no `clip-path`, no filters, no `object-fit`, no web fonts
   (`@font-face` is parsed but not downloaded).
@@ -221,7 +241,24 @@ JS/load error counts, and the PNG path.
 - Text: no bidi, no complex shaping, no `white-space: pre-wrap`
   edge cases, no hyphenation.
 - JS: no `getComputedStyle`, no `Promise` constructor exposure beyond
-  what Boa provides, no `WebSocket`, no `EventSource`, no `Worker`.
+  what Boa provides, no `WebSocket`, no `EventSource`.
+
+## Real sites (checked 2026-12-02, release CLI, `--wait 2000`)
+
+- **example.com: pass.** 0 JS errors, 0 load errors.
+- **Hacker News: good.** Real table rows — rank, title link,
+  domain, and a subtext row (points / author / age / comments)
+  under each story; header links spaced correctly. 0 JS errors.
+- **BBC News: partial.** Hero image and headline render (headline
+  below the image, "LIVE" label overlapping its start); body
+  stories squeeze into a narrow column (grid sizing, above);
+  18 JS errors, 0 load errors.
+- **YouTube home: shell only.** Title loads, 0% painted — the feed
+  does not build. Direct progressive-MP4 `<video>` playback is
+  proven separately (see [Media playback](#media-playback)).
+- **YouTube video page / MyAnimeList: not verified in v0.3.**
+  The video-page test was not re-run after the v0.2 attempt timed
+  out; MyAnimeList's live load was not re-attempted.
 
 ## Layout of the repo
 
