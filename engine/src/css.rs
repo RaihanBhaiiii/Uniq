@@ -1606,6 +1606,16 @@ pub enum TextDecoration {
     Overline,
 }
 
+/// `object-fit`: how a replaced element (`<img>`) fills its box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectFit {
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GridAutoFlow {
     Row,
@@ -1648,6 +1658,7 @@ pub struct ComputedStyle {
     pub opacity: f32,
     pub white_space: WhiteSpace,
     pub text_decoration: TextDecoration,
+    pub object_fit: ObjectFit,
     // Flexbox.
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
@@ -1716,6 +1727,7 @@ impl ComputedStyle {
             opacity: 1.0,
             white_space: WhiteSpace::Normal,
             text_decoration: TextDecoration::None,
+            object_fit: ObjectFit::Fill,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::FlexStart,
@@ -1778,6 +1790,7 @@ impl ComputedStyle {
             opacity: 1.0,
             white_space: parent.white_space,
             text_decoration: parent.text_decoration,
+            object_fit: ObjectFit::Fill,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::FlexStart,
@@ -1845,6 +1858,11 @@ fn apply_ua_defaults(style: &mut ComputedStyle, tag: &str) {
     ];
     if block_tags.contains(&tag) {
         style.display = Display::Block;
+    }
+    // `<center>` centres its inline content (and any definite-width
+    // table, via the legacy table-centring rule in layout).
+    if tag == "center" {
+        style.text_align = TextAlign::Center;
     }
     // Tables get their real table displays (laid out by layout_table).
     match tag {
@@ -2243,6 +2261,15 @@ fn apply_declaration(style: &mut ComputedStyle, name: &str, value: &str, ctx: &S
                 _ => WhiteSpace::Normal,
             }
         }
+        "object-fit" => {
+            style.object_fit = match value.trim().to_ascii_lowercase().as_str() {
+                "contain" => ObjectFit::Contain,
+                "cover" => ObjectFit::Cover,
+                "none" => ObjectFit::None,
+                "scale-down" => ObjectFit::ScaleDown,
+                _ => ObjectFit::Fill,
+            }
+        }
         "text-decoration" => {
             let v = value.trim().to_ascii_lowercase();
             if v.contains("underline") {
@@ -2450,6 +2477,7 @@ pub fn compute_style(node: &Handle, parent: &ComputedStyle, ctx: &StyleCtx) -> C
     let tag = dom::tag_name(node).unwrap_or_default();
     let mut style = ComputedStyle::inherit_from(parent);
     apply_ua_defaults(&mut style, &tag);
+    apply_presentational_hints(&mut style, node, &tag);
 
     // Gather matching declarations across all sheets.
     let mut matched: Vec<(u32, usize, bool, &Declaration)> = Vec::new();
@@ -2493,4 +2521,71 @@ pub fn compute_style(node: &Handle, parent: &ComputedStyle, ctx: &StyleCtx) -> C
     }
 
     style
+}
+
+/// Parse a presentational width/height attribute: `200`, `200px` or
+/// `85%`.
+fn parse_attr_length(value: &str) -> Option<Length> {
+    let v = value.trim();
+    if let Some(p) = v.strip_suffix('%') {
+        return p.trim().parse::<f32>().ok().map(Length::Percent);
+    }
+    let v = v.strip_suffix("px").unwrap_or(v).trim();
+    v.parse::<f32>().ok().map(Length::Px)
+}
+
+/// Old-style HTML presentational attributes behave like low-priority
+/// author rules: `bgcolor`, `width`/`height` on table elements, and
+/// `align` (centres a table, or sets text alignment on a cell). Author
+/// CSS and inline style win because these are applied before the
+/// cascade.
+fn apply_presentational_hints(style: &mut ComputedStyle, node: &Handle, tag: &str) {
+    if let Some(bg) = dom::attr(node, "bgcolor") {
+        if let Some(c) = parse_color(&bg) {
+            style.background = Some(c);
+        }
+    }
+    if matches!(
+        tag,
+        "table" | "td" | "th" | "tr" | "col" | "colgroup" | "hr"
+    ) {
+        if let Some(w) = dom::attr(node, "width").and_then(|v| parse_attr_length(&v)) {
+            style.width = w;
+        }
+        if let Some(h) = dom::attr(node, "height").and_then(|v| parse_attr_length(&v)) {
+            style.height = h;
+        }
+    }
+    // Legacy `<center><table width=...>`: the table box is centred, but
+    // the `center` text alignment must not leak into the table's cells.
+    if tag == "table" {
+        if let Some(parent) = dom::parent(node) {
+            if dom::tag_name(&parent).as_deref() == Some("center")
+                && style.width != Length::Auto
+            {
+                style.margin[1] = Length::Auto;
+                style.margin[3] = Length::Auto;
+                style.text_align = TextAlign::Left;
+            }
+        }
+    }
+    if let Some(align) = dom::attr(node, "align") {
+        let a = align.trim().to_ascii_lowercase();
+        if tag == "table" && a == "center" {
+            // `align=center` on a table centres the table box itself.
+            style.margin[1] = Length::Auto;
+            style.margin[3] = Length::Auto;
+            style.text_align = TextAlign::Left;
+        } else if matches!(
+            tag,
+            "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "col" | "colgroup" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        ) {
+            style.text_align = match a.as_str() {
+                "center" => TextAlign::Center,
+                "right" => TextAlign::Right,
+                "justify" => TextAlign::Justify,
+                _ => TextAlign::Left,
+            };
+        }
+    }
 }

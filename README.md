@@ -7,7 +7,7 @@ YouTube, news sites, anime streaming sites — everything a normal
 browser does. Staying small is a preference, not a constraint: features
 are not cut just to stay light.
 
-> Status: **v0.2.0 — real pages load end to end.** The engine fetches
+> Status: **v0.4.0 — real pages load end to end.** The engine fetches
 > pages over HTTP(S) itself (stylesheets, images, scripts included),
 > lays out with flexbox and grid, runs JavaScript with timers, `fetch`,
 > XHR, cookies and storage, and renders a bitmap. It is an **engine
@@ -107,14 +107,16 @@ VP9/AV1 or hardware decoding), installed via
 
 ```sh
 cargo check --workspace        # everything, incl. FFI + CLI
-cargo test --workspace         # 51 tests: 50 lib/integration tests
+cargo test --workspace         # 61 tests: 60 lib/integration tests
                                # (parse, cascade, flex, grid, @media,
                                # vars/calc, images, load_url against a
                                # local server, cookies, storage,
                                # timers, JS, click, scroll, floats,
                                # tables, shadow DOM, workers, video
                                # playback, selector combinators,
-                               # inline whitespace/margins) + 1 doc-test
+                               # inline whitespace/margins, auto
+                               # margins, presentational attributes,
+                               # object-fit) + 1 doc-test
 cargo test --no-default-features   # fast check without Boa
 cargo run -p uniq-render -- <url-or-file>   # render a page to out.png
 cargo build --release -p uniq-engine-ffi    # libuniq_engine_ffi.so (cdylib)
@@ -169,7 +171,8 @@ JS/load error counts, and the PNG path.
   child / sibling combinators, comma groups, `:root`, `:empty`,
   `:not()`, `:is()`/`:where()`; cascade by specificity, order and
   `!important`; inline `style=""`; `<style>` blocks; `<link>`
-  stylesheets. Properties: `display` (block/inline/flex/grid/none),
+  stylesheets. Auto horizontal margins centre a fixed-width box
+  (`margin: 0 auto`). Properties: `display` (block/inline/flex/grid/none),
   `color`, `background(-color)`, `font-size`, `font-weight`,
   `line-height`, `width`/`height` (incl. min/max), `margin`/`padding`
   (incl. shorthands), `border`/`border-width`/`border-color`,
@@ -178,15 +181,19 @@ JS/load error counts, and the PNG path.
   `box-sizing`, `z-index`, `flex` (+ direction/wrap/grow/shrink/
   justify/align/order/gap), `grid` (+ template/columns/rows/areas/
   auto-flow/gap), `@media` (min/max-width), CSS variables
-  (`var(--x, fallback)`), `calc()`, `vw`/`vh`/`vmin`/`vmax`/`rem`,
-  `hsl()`/named colors, `font` shorthand.
+  (`var(--x, fallback)`),   `calc()`, `vw`/`vh`/`vmin`/`vmax`/`rem`,
+  `hsl()`/named colors, `font` shorthand, `object-fit`
+  (`fill`/`contain`/`cover`/`none`/`scale-down`).
+- HTML presentational attributes act like low-priority author rules:
+  `bgcolor`, `width`/`height` on table elements, and `align` (centres
+  a table, sets cell text alignment). Author CSS still wins.
 - Layout: block stacking, **flexbox** (row/column, wrap, grow/shrink,
   justify, align, align-content), **CSS grid** (explicit tracks incl.
   `fr`/`repeat()`/`minmax()`, auto-placement, spans, implicit rows),
   absolute/fixed positioning, inline text wrapping with real font
   metrics, hit-testing for links and click dispatch.
 - Images: real decoding (PNG/JPEG/GIF/WebP via the `image` crate),
-  cached by URL, scaled to the laid-out size.
+  cached by URL, scaled to the laid-out size, with `object-fit`.
 - Painting: backgrounds, borders, text (fontdue glyph rasterization),
   real images, video/audio overlays (poster box + label — no decoder),
   underlines — software only, to an RGBA bitmap or PNG.
@@ -230,11 +237,11 @@ JS/load error counts, and the PNG path.
   but the headline lands below the image and body stories squeeze
   into a ~110 px column. Floats exist but do not narrow block boxes
   (only inline content avoids them); no margin collapsing;
-  `rowspan` / `vertical-align` unsupported; `bgcolor` and `width`
-  attributes on tables are not applied (Hacker News' orange header
-  background and 85% centred table are missing for that reason).
+  `rowspan` / `vertical-align` unsupported; `cellpadding`,
+  `cellspacing` and `border` attributes on tables are ignored
+  (`bgcolor`, `width` and `align` are applied as of v0.4.0).
 - No `position: sticky`, no transforms/transitions/animations,
-  no `clip-path`, no filters, no `object-fit`, no web fonts
+  no `clip-path`, no filters, no `object-position`, no web fonts
   (`@font-face` is parsed but not downloaded).
 - No form submission/navigation from `<form>` (links and
   `location.href` work), no downloads, no file upload.
@@ -243,12 +250,14 @@ JS/load error counts, and the PNG path.
 - JS: no `getComputedStyle`, no `Promise` constructor exposure beyond
   what Boa provides, no `WebSocket`, no `EventSource`.
 
-## Real sites (checked 2026-12-02, release CLI, `--wait 2000`)
+## Real sites (checked 2026-12-11, debug CLI, `--wait 1500`)
 
 - **example.com: pass.** 0 JS errors, 0 load errors.
 - **Hacker News: good.** Real table rows — rank, title link,
   domain, and a subtext row (points / author / age / comments)
-  under each story; header links spaced correctly. 0 JS errors.
+  under each story; header links spaced correctly, the orange
+  `bgcolor` header paints, and the 85% table is centred. 0 JS
+  errors; 1 load error (the SVG logo, whose format is not decoded).
 - **BBC News: partial.** Hero image and headline render (headline
   below the image, "LIVE" label overlapping its start); body
   stories squeeze into a narrow column (grid sizing, above);

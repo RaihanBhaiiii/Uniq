@@ -111,6 +111,8 @@ pub enum InlineContent {
         height: f32,
         alt: String,
         image: Option<Rc<DecodedImage>>,
+        /// `object-fit` — how the image fills the box when scaled.
+        fit: crate::css::ObjectFit,
         link: Option<String>,
     },
     /// A form control (`<input>` / `<button>`) drawn as a bordered box.
@@ -517,14 +519,33 @@ fn layout_block_with_style(
         Some(w) => w.max(0.0),
         None => content_width_for(&style, containing_width),
     };
-    let content_x = x + margin[3] + border[3] + padding[3];
+    // `margin: 0 auto` on a box with a definite width centres it inside
+    // its containing block (or pushes it to the right when only the
+    // left margin is auto). Real CSS treats auto margins as free space.
+    let mut x_shift = 0.0;
+    if forced_content_width.is_none() && style.width != Length::Auto {
+        let left_auto = style.margin[3] == Length::Auto;
+        let right_auto = style.margin[1] == Length::Auto;
+        if left_auto || right_auto {
+            let pad_h = padding[3] + padding[1];
+            let border_h = border[3] + border[1];
+            let border_box_w = content_width + pad_h + border_h;
+            let free = (containing_width - border_box_w - margin[3] - margin[1]).max(0.0);
+            x_shift = match (left_auto, right_auto) {
+                (true, true) => free / 2.0,
+                (true, false) => free,
+                _ => 0.0,
+            };
+        }
+    }
+    let content_x = x + x_shift + margin[3] + border[3] + padding[3];
     let content_y = y + margin[0] + border[0] + padding[0];
     let fixed = style.position == Position::Fixed;
 
     let bx = BoxRef::new(RefCell::new(LayoutBox {
         node: Some(node.clone()),
         style: style.clone(),
-        x: x + margin[3],
+        x: x + x_shift + margin[3],
         y: y + margin[0],
         content_width,
         content_height: 0.0,
@@ -1420,6 +1441,7 @@ impl<'a> InlineLayout<'a> {
             height: h,
             alt,
             image: decoded,
+            fit: style.object_fit,
             link,
         });
         self.cursor_x += w;

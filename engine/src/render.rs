@@ -11,7 +11,7 @@
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 use crate::css::Rgba;
-use crate::css::{Overflow, Visibility};
+use crate::css::{ObjectFit, Overflow, Visibility};
 use crate::layout::{BoxRef, InlineContent, MediaKind};
 use crate::media::VideoFrame;
 
@@ -121,13 +121,14 @@ fn paint_box(
                 height,
                 alt,
                 image,
+                fit,
                 ..
             } => {
                 let ix = *x;
                 let iy = *y - scroll;
                 match image {
                     Some(img) => {
-                        draw_image(pixmap, img, ix, iy, *width, *height);
+                        draw_image(pixmap, img, ix, iy, *width, *height, *fit);
                     }
                     None => {
                         fill_rect(pixmap, ix, iy, *width, *height, Rgba(238, 238, 238, 255));
@@ -216,10 +217,11 @@ fn paint_box(
     let _ = Overflow::Visible; // overflow clipping is not implemented yet
 }
 
-/// Draw a decoded image, scaled to (width × height) with bilinear
-/// filtering. `tiny-skia`'s `draw_pixmap` cannot scale (its pattern
-/// transform is fixed), so the image is resampled into a temporary
-/// pixmap at the target size first.
+/// Draw a decoded image with bilinear filtering, honouring
+/// `object-fit` (`fill`, `contain`, `cover`, `none`, `scale-down`).
+/// `tiny-skia`'s `draw_pixmap` cannot scale, so the image is resampled
+/// into a temporary pixmap at the target size first; uncovered parts of
+/// the box keep what was painted under the image.
 fn draw_image(
     pixmap: &mut Pixmap,
     image: &crate::images::DecodedImage,
@@ -227,19 +229,71 @@ fn draw_image(
     y: f32,
     width: f32,
     height: f32,
+    fit: ObjectFit,
 ) {
+    let src = &image.pixmap;
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
     let tw = width.round().max(1.0) as u32;
     let th = height.round().max(1.0) as u32;
-    let src = &image.pixmap;
-    let scaled = if src.width() == tw && src.height() == th {
+    // (source crop in px, destination size in px, destination offset)
+    let (sx, sy, cw, ch, dw, dh, dx, dy) = match fit {
+        ObjectFit::Fill => (0.0, 0.0, sw, sh, tw, th, 0.0, 0.0),
+        ObjectFit::Contain | ObjectFit::ScaleDown => {
+            let mut scale = (tw as f32 / sw).min(th as f32 / sh);
+            if fit == ObjectFit::ScaleDown {
+                scale = scale.min(1.0);
+            }
+            let dw = (sw * scale).round().max(1.0) as u32;
+            let dh = (sh * scale).round().max(1.0) as u32;
+            let dx = (tw as f32 - dw as f32) / 2.0;
+            let dy = (th as f32 - dh as f32) / 2.0;
+            (0.0, 0.0, sw, sh, dw, dh, dx, dy)
+        }
+        ObjectFit::Cover => {
+            let scale = (tw as f32 / sw).max(th as f32 / sh);
+            let cw = (tw as f32 / scale).min(sw);
+            let ch = (th as f32 / scale).min(sh);
+            (
+                (sw - cw) / 2.0,
+                (sh - ch) / 2.0,
+                cw,
+                ch,
+                tw,
+                th,
+                0.0,
+                0.0,
+            )
+        }
+        ObjectFit::None => (
+            0.0,
+            0.0,
+            sw,
+            sh,
+            sw as u32,
+            sh as u32,
+            (tw as f32 - sw) / 2.0,
+            (th as f32 - sh) / 2.0,
+        ),
+    };
+    let scaled = if sx == 0.0
+        && sy == 0.0
+        && cw as u32 == dw
+        && ch as u32 == dh
+        && src.width() == dw
+        && src.height() == dh
+    {
         src.clone()
     } else {
-        scale_pixmap(src, tw, th)
+        resample_rect(src, sx, sy, cw, ch, dw, dh)
     };
     let paint = PixmapPaint::default();
     pixmap.draw_pixmap(
-        x.round() as i32,
-        y.round() as i32,
+        (x + dx).round() as i32,
+        (y + dy).round() as i32,
         scaled.as_ref(),
         &paint,
         Transform::identity(),
@@ -249,22 +303,29 @@ fn draw_image(
 
 /// Bilinear resample of a premultiplied-RGBA pixmap.
 fn scale_pixmap(src: &Pixmap, tw: u32, th: u32) -> Pixmap {
-    let sw = src.width();
-    let sh = src.height();
+    resample_rect(src, 0.0, 0.0, src.width() as f32, src.height() as f32, tw, th)
+}
+
+/// Bilinear resample of the source rectangle (`sx`, `sy`, `sw` × `sh`)
+/// into an output pixmap of `tw` × `th`.
+fn resample_rect(src: &Pixmap, sx: f32, sy: f32, sw: f32, sh: f32, tw: u32, th: u32) -> Pixmap {
+    let iw = src.width();
+    let ih = src.height();
     let mut out = Pixmap::new(tw, th).unwrap_or_else(|| Pixmap::new(1, 1).unwrap());
     let src_data = src.data();
     let out_data = out.data_mut();
     for oy in 0..th {
-        let sy = (oy as f32 + 0.5) * sh as f32 / th as f32 - 0.5;
-        let y0 = sy.floor().max(0.0) as u32;
-        let y1 = (y0 + 1).min(sh - 1);
+        let sy = sy + (oy as f32 + 0.5) * sh / th as f32 - 0.5;
+        let y0 = (sy.floor().max(0.0) as u32).min(ih.saturating_sub(1));
+        let y1 = (y0 + 1).min(ih - 1);
         let fy = (sy - y0 as f32).clamp(0.0, 1.0);
         for ox in 0..tw {
-            let sx = (ox as f32 + 0.5) * sw as f32 / tw as f32 - 0.5;
-            let x0 = sx.floor().max(0.0) as u32;
-            let x1 = (x0 + 1).min(sw - 1);
+            let sx = sx + (ox as f32 + 0.5) * sw / tw as f32 - 0.5;
+            let sx = sx.max(0.0);
+            let x0 = (sx.floor() as u32).min(iw.saturating_sub(1));
+            let x1 = (x0 + 1).min(iw - 1);
             let fx = (sx - x0 as f32).clamp(0.0, 1.0);
-            let idx = |x: u32, y: u32| -> usize { ((y * sw + x) * 4) as usize };
+            let idx = |x: u32, y: u32| -> usize { ((y * iw + x) * 4) as usize };
             let oidx = ((oy * tw + ox) * 4) as usize;
             for ch in 0..4 {
                 let p00 = src_data[idx(x0, y0) + ch] as f32;

@@ -1,6 +1,6 @@
 [package]
 name = "uniq-engine"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Uniq browser engine core: HTML parsing (html5ever), CSS (cssparser/selectors), flex/grid layout, software rendering (tiny-skia), JS (Boa), networking + cookies + storage"
 license = "MIT OR Apache-2.0"
