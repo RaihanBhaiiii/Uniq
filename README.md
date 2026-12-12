@@ -107,7 +107,7 @@ VP9/AV1 or hardware decoding), installed via
 
 ```sh
 cargo check --workspace        # everything, incl. FFI + CLI
-cargo test --workspace         # 61 tests: 60 lib/integration tests
+cargo test --workspace         # 64 tests: 63 lib/integration tests
                                # (parse, cascade, flex, grid, @media,
                                # vars/calc, images, load_url against a
                                # local server, cookies, storage,
@@ -116,7 +116,7 @@ cargo test --workspace         # 61 tests: 60 lib/integration tests
                                # playback, selector combinators,
                                # inline whitespace/margins, auto
                                # margins, presentational attributes,
-                               # object-fit) + 1 doc-test
+                               # object-fit, grid track sizing) + 1 doc-test
 cargo test --no-default-features   # fast check without Boa
 cargo run -p uniq-render -- <url-or-file>   # render a page to out.png
 cargo build --release -p uniq-engine-ffi    # libuniq_engine_ffi.so (cdylib)
@@ -232,14 +232,16 @@ JS/load error counts, and the PNG path.
   built by those APIs — expect a shell, not a working feed, until
   those land. (Shadow DOM, custom elements, `MutationObserver`,
   `IntersectionObserver` and dedicated `Worker`s landed in v0.3.0.)
-- **CSS grid track sizing is wrong on complex pages** (`fr` tracks
-  resolve too narrow): on BBC News the hero image and headline render
-  but the headline lands below the image and body stories squeeze
-  into a ~110 px column. Floats exist but do not narrow block boxes
-  (only inline content avoids them); no margin collapsing;
-  `rowspan` / `vertical-align` unsupported; `cellpadding`,
-  `cellspacing` and `border` attributes on tables are ignored
-  (`bgcolor`, `width` and `align` are applied as of v0.4.0).
+- **CSS grid track sizing is now bounded by the container.** `auto`
+  tracks are clamped to the space the fixed tracks and gaps leave, and
+  they stretch to fill the container when no `fr` track takes the rest
+  (v0.4.0). Before this, an `auto` track took its max-content width
+  (3800 px on BBC News), and 24-column grids inside it got no space,
+  so body stories squeezed into one ~140 px column. Floats exist but
+  do not narrow block boxes (only inline content avoids them); no
+  margin collapsing; `rowspan` / `vertical-align` unsupported;
+  `cellpadding`, `cellspacing` and `border` attributes on tables are
+  ignored (`bgcolor`, `width` and `align` are applied as of v0.4.0).
 - No `position: sticky`, no transforms/transitions/animations,
   no `clip-path`, no filters, no `object-position`, no web fonts
   (`@font-face` is parsed but not downloaded).
@@ -258,10 +260,12 @@ JS/load error counts, and the PNG path.
   under each story; header links spaced correctly, the orange
   `bgcolor` header paints, and the 85% table is centred. 0 JS
   errors; 1 load error (the SVG logo, whose format is not decoded).
-- **BBC News: partial.** Hero image and headline render (headline
-  below the image, "LIVE" label overlapping its start); body
-  stories squeeze into a narrow column (grid sizing, above);
-  18 JS errors, 0 load errors.
+- **BBC News: partial.** The hero image, the lead headline and the
+  three-story list on its right now lay out at real widths (grid
+  sizing, above). The headline sits below the image instead of over
+  it, its "LIVE" label overlaps the first word, the headline font is
+  too large so it wraps into many lines, and some cards further down
+  still land in a narrow column. 19 JS errors, 0 load errors.
 - **YouTube home: shell only.** Title loads, 0% painted — the feed
   does not build. Direct progressive-MP4 `<video>` playback is
   proven separately (see [Media playback](#media-playback)).

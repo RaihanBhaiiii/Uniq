@@ -2464,6 +2464,7 @@ fn resolve_tracks(
     let mut sizes = vec![0.0f32; tracks.len()];
     let mut used = gaps;
     let mut total_fr = 0.0f32;
+    let mut auto_tracks: Vec<usize> = Vec::new();
     for (i, t) in tracks.iter().enumerate() {
         match t {
             TrackSize::Px(px) => {
@@ -2476,10 +2477,23 @@ fn resolve_tracks(
             }
             TrackSize::Fr(fr) => total_fr += fr,
             TrackSize::Auto | TrackSize::MinContent | TrackSize::MaxContent => {
-                sizes[i] = auto_sizes.get(i).copied().unwrap_or(0.0);
+                sizes[i] = auto_sizes.get(i).copied().unwrap_or(0.0).max(0.0);
                 used += sizes[i];
+                auto_tracks.push(i);
             }
         }
+    }
+    // Content-sized tracks must fit in the space that the fixed tracks
+    // and gaps leave. A long paragraph has a huge max-content width, but
+    // the grid may not use it to push the other tracks out of view.
+    let auto_total: f32 = auto_tracks.iter().map(|&i| sizes[i]).sum();
+    let space_for_auto = (container - (used - auto_total)).max(0.0);
+    if auto_total > space_for_auto && auto_total > 0.0 {
+        let scale = space_for_auto / auto_total;
+        for &i in &auto_tracks {
+            sizes[i] *= scale;
+        }
+        used = used - auto_total + auto_total * scale;
     }
     let remaining = (container - used).max(0.0);
     if total_fr > 0.0 {
@@ -2487,6 +2501,12 @@ fn resolve_tracks(
             if let TrackSize::Fr(fr) = t {
                 sizes[i] = remaining * fr / total_fr;
             }
+        }
+    } else if !auto_tracks.is_empty() {
+        // `auto` tracks stretch to fill the container.
+        let share = remaining / auto_tracks.len() as f32;
+        for &i in &auto_tracks {
+            sizes[i] += share;
         }
     }
     sizes

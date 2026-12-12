@@ -146,6 +146,60 @@ fn cell_align_attribute_sets_text_alignment() {
 }
 
 // ---------------------------------------------------------------------------
+// Grid track sizing: `auto` tracks must fit inside the container, and
+// they must not take the space that `fr` tracks need.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn grid_auto_track_stretches_to_fill_the_container() {
+    let tree = layout(
+        "<div style=\"display:grid;grid-template-columns:auto\"><div id=\"a\" style=\"height:10px\"></div></div>",
+        400.0,
+    );
+    let a = find_box(&tree.root, "a").expect("item");
+    let w = a.borrow().content_width;
+    assert!(approx(w, 384.0), "auto track width = {}", w);
+}
+
+#[test]
+fn grid_auto_track_does_not_grow_past_the_container() {
+    let text = "word ".repeat(300);
+    let tree = layout(
+        &format!(
+            "<div style=\"display:grid;grid-template-columns:auto\"><div id=\"a\">{}</div></div>",
+            text
+        ),
+        400.0,
+    );
+    let a = find_box(&tree.root, "a").expect("item");
+    let w = a.borrow().content_width;
+    assert!(w <= 385.0, "auto track overflows the container: {}", w);
+}
+
+#[test]
+fn grid_fr_tracks_keep_their_space_inside_an_auto_column() {
+    let tree = layout(
+        "<div style=\"display:grid;grid-template-columns:auto\">\
+           <div id=\"inner\" style=\"display:grid;grid-template-columns:repeat(12,1fr);gap:8px\">\
+             <div id=\"a\" style=\"grid-column:1/span 6;height:10px\"></div>\
+             <div id=\"b\" style=\"grid-column:7/span 6;height:10px\"></div>\
+           </div>\
+         </div>",
+        400.0,
+    );
+    let inner = find_box(&tree.root, "inner").expect("inner grid");
+    let inner_w = inner.borrow().content_width;
+    assert!(approx(inner_w, 384.0), "inner grid width = {}", inner_w);
+    // 384 - 11 gaps of 8px = 296, so each of the 12 tracks is 24.67px;
+    // a span of 6 tracks plus 5 gaps is 188px.
+    let a = find_box(&tree.root, "a").expect("left item");
+    let b = find_box(&tree.root, "b").expect("right item");
+    let a_w = a.borrow().content_width;
+    assert!(approx(a_w, 188.0), "left item width = {}", a_w);
+    assert!(b.borrow().x - a.borrow().x > 180.0, "right item x = {}", b.borrow().x);
+}
+
+// ---------------------------------------------------------------------------
 // object-fit.
 // ---------------------------------------------------------------------------
 
