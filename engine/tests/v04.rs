@@ -200,6 +200,38 @@ fn grid_fr_tracks_keep_their_space_inside_an_auto_column() {
 }
 
 // ---------------------------------------------------------------------------
+// Grid placement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn grid_item_with_a_definite_row_does_not_push_others_to_the_next_row() {
+    let tree = layout(
+        "<div style=\"display:grid;grid-template-columns:repeat(4,1fr);width:400px\">\
+           <div id=\"img\" style=\"grid-column:3/span 2;grid-row:1;height:100px\"></div>\
+           <div id=\"text\" style=\"grid-column:1/span 2;height:20px\"></div>\
+         </div>",
+        400.0,
+    );
+    let text = find_box(&tree.root, "text").expect("text");
+    let img = find_box(&tree.root, "img").expect("image");
+    let (ty, iy) = (text.borrow().y, img.borrow().y);
+    assert!(approx(ty, iy), "text y = {}, image y = {}", ty, iy);
+}
+
+#[test]
+fn negative_grid_lines_count_back_from_the_end() {
+    let tree = layout(
+        "<div style=\"display:grid;grid-template-columns:repeat(4,1fr);width:400px\">\
+           <div id=\"a\" style=\"grid-column:1/-1;height:10px\"></div>\
+         </div>",
+        400.0,
+    );
+    let a = find_box(&tree.root, "a").expect("item");
+    let w = a.borrow().content_width;
+    assert!(approx(w, 400.0), "item width = {}", w);
+}
+
+// ---------------------------------------------------------------------------
 // object-fit.
 // ---------------------------------------------------------------------------
 

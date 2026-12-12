@@ -107,7 +107,7 @@ VP9/AV1 or hardware decoding), installed via
 
 ```sh
 cargo check --workspace        # everything, incl. FFI + CLI
-cargo test --workspace         # 64 tests: 63 lib/integration tests
+cargo test --workspace         # 66 tests: 65 lib/integration tests
                                # (parse, cascade, flex, grid, @media,
                                # vars/calc, images, load_url against a
                                # local server, cookies, storage,
@@ -189,7 +189,8 @@ JS/load error counts, and the PNG path.
   a table, sets cell text alignment). Author CSS still wins.
 - Layout: block stacking, **flexbox** (row/column, wrap, grow/shrink,
   justify, align, align-content), **CSS grid** (explicit tracks incl.
-  `fr`/`repeat()`/`minmax()`, auto-placement, spans, implicit rows),
+  `fr`/`repeat()`/`minmax()`, negative line numbers, CSS-ordered
+  auto-placement, spans, implicit rows),
   absolute/fixed positioning, inline text wrapping with real font
   metrics, hit-testing for links and click dispatch.
 - Images: real decoding (PNG/JPEG/GIF/WebP via the `image` crate),
@@ -252,7 +253,7 @@ JS/load error counts, and the PNG path.
 - JS: no `getComputedStyle`, no `Promise` constructor exposure beyond
   what Boa provides, no `WebSocket`, no `EventSource`.
 
-## Real sites (checked 2026-12-11, debug CLI, `--wait 1500`)
+## Real sites (checked 2026-12-12, debug CLI, `--wait 2000`)
 
 - **example.com: pass.** 0 JS errors, 0 load errors.
 - **Hacker News: good.** Real table rows — rank, title link,
@@ -260,12 +261,15 @@ JS/load error counts, and the PNG path.
   under each story; header links spaced correctly, the orange
   `bgcolor` header paints, and the 85% table is centred. 0 JS
   errors; 1 load error (the SVG logo, whose format is not decoded).
-- **BBC News: partial.** The hero image, the lead headline and the
-  three-story list on its right now lay out at real widths (grid
-  sizing, above). The headline sits below the image instead of over
-  it, its "LIVE" label overlaps the first word, the headline font is
-  too large so it wraps into many lines, and some cards further down
-  still land in a narrow column. 19 JS errors, 0 load errors.
+- **BBC News: partial.** The lead card now follows its own CSS grid:
+  the headline block sits beside the hero image in the first row, and
+  the red LIVE label floats at the start of the first headline line
+  instead of covering it. The three-story list and lower card rows
+  render too. Headlines wrap more than on the real site because the
+  Reith web fonts are not downloaded (the fallback serif is wider),
+  the hero image keeps its own ratio (`aspect-ratio` is unsupported),
+  and cards that the CSS places in 5–8 of 24 columns stay narrow at a
+  1000 px window. 18 JS errors, 0 load errors.
 - **YouTube home: shell only.** Title loads, 0% painted — the feed
   does not build. Direct progressive-MP4 `<video>` playback is
   proven separately (see [Media playback](#media-playback)).

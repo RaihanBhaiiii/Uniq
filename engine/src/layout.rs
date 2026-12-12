@@ -2512,6 +2512,57 @@ fn resolve_tracks(
     sizes
 }
 
+/// True when a `row_span` × `col_span` area at (row, col) is inside the
+/// grid and does not touch an occupied cell.
+fn grid_span_free(
+    occupied: &[Vec<bool>],
+    row: usize,
+    col: usize,
+    row_span: usize,
+    col_span: usize,
+    ncols: usize,
+) -> bool {
+    if col + col_span > ncols.max(1) {
+        return false;
+    }
+    for dr in 0..row_span {
+        for dc in 0..col_span {
+            if occupied
+                .get(row + dr)
+                .and_then(|r| r.get(col + dc))
+                .copied()
+                .unwrap_or(false)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Mark a `row_span` × `col_span` area as occupied, growing the grid.
+fn grid_mark(
+    occupied: &mut Vec<Vec<bool>>,
+    row: usize,
+    col: usize,
+    row_span: usize,
+    col_span: usize,
+    ncols: usize,
+) {
+    while occupied.len() < row + row_span {
+        occupied.push(vec![false; ncols.max(1)]);
+    }
+    for dr in 0..row_span {
+        let line = &mut occupied[row + dr];
+        while line.len() < col + col_span {
+            line.push(false);
+        }
+        for dc in 0..col_span {
+            line[col + dc] = true;
+        }
+    }
+}
+
 /// Lay out a grid container's children. Returns the content height.
 #[allow(clippy::too_many_arguments)]
 fn layout_grid_children(
@@ -2624,67 +2675,98 @@ fn layout_grid_children(
     let ncols = col_tracks.len();
     let nrows_template = style.grid_template_rows.len();
 
-    // Placement (row-major auto-placement).
-    let mut occupied: Vec<Vec<bool>> = Vec::new();
-    let ensure_cell = |occupied: &mut Vec<Vec<bool>>, r: usize, c: usize| {
-        while occupied.len() <= r {
-            occupied.push(vec![false; ncols.max(1)]);
-        }
-        while occupied[r].len() <= c {
-            occupied[r].push(false);
-        }
-    };
-    let mut cursor = (0usize, 0usize);
+    // Grid lines count from 1. A negative line counts back from the end
+    // of the explicit grid, so `-1` is its last line and `1 / -1` covers
+    // every column.
     for item in &mut items {
-        let (mut r, mut c) = match (item.row_start, item.col_start) {
-            (Some(rs), Some(cs)) => (
-                (rs - 1).max(0) as usize,
-                (cs - 1).max(0) as usize,
-            ),
-            (Some(rs), None) => ((rs - 1).max(0) as usize, cursor.1),
-            (None, Some(cs)) => (cursor.0, (cs - 1).max(0) as usize),
-            (None, None) => cursor,
-        };
-        // Find a free cell for the span.
-        loop {
-            let mut free = true;
-            for dr in 0..item.row_span as usize {
-                for dc in 0..item.col_span as usize {
-                    if c + dc >= ncols {
-                        free = false;
-                        break;
-                    }
-                    ensure_cell(&mut occupied, r + dr, c + dc);
-                    if occupied[r + dr][c + dc] {
-                        free = false;
-                        break;
-                    }
-                }
-                if !free {
-                    break;
-                }
+        let resolve_line = |n: i32| -> i32 {
+            if n < 0 {
+                ncols as i32 + 2 + n
+            } else {
+                n
             }
-            if free {
+        };
+        item.col_start = item.col_start.map(resolve_line);
+        item.col_end = item.col_end.map(resolve_line);
+        if let (Some(s), Some(e)) = (item.col_start, item.col_end) {
+            item.col_span = (e - s).max(1);
+        }
+    }
+
+    // Placement (CSS Grid §8.5 row-major auto-placement).
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+
+    // Items with a definite row go first. They fill the grid but do not
+    // move the cursor that the remaining items use.
+    for item in items.iter_mut().filter(|i| i.row_start.is_some()) {
+        let rs = item.row_span.max(1) as usize;
+        let cs = item.col_span.clamp(1, ncols.max(1) as i32) as usize;
+        let r = (item.row_start.unwrap() - 1).max(0) as usize;
+        let start = match item.col_start {
+            Some(v) => (v - 1).max(0) as usize,
+            None => 0,
+        };
+        let mut c = start;
+        let mut placed = false;
+        for _ in 0..ncols.max(1) {
+            if grid_span_free(&occupied, r, c, rs, cs, ncols) {
+                placed = true;
                 break;
             }
-            c += 1;
-            if c + (item.col_span as usize) > ncols {
-                c = 0;
-                r += 1;
-            }
+            c = (c + 1) % ncols.max(1);
         }
-        for dr in 0..item.row_span as usize {
-            for dc in 0..item.col_span as usize {
-                ensure_cell(&mut occupied, r + dr, c + dc);
-                occupied[r + dr][c + dc] = true;
-            }
+        if !placed {
+            c = start;
         }
+        grid_mark(&mut occupied, r, c, rs, cs, ncols);
         item.row = r;
         item.col = c;
-        // Advance the cursor past this item.
-        cursor = (r, c + item.col_span as usize);
-        if cursor.1 >= ncols {
-            cursor = (r + 1, 0);
+    }
+
+    // The rest: a cursor walks the grid. An item with a definite column
+    // starts at that column (moving down a row if the cursor has already
+    // passed it); everything else goes into the next free cell.
+    let mut cursor = (0usize, 0usize);
+    for item in items.iter_mut().filter(|i| i.row_start.is_none()) {
+        let rs = item.row_span.max(1) as usize;
+        let cs = item.col_span.clamp(1, ncols.max(1) as i32) as usize;
+        if let Some(line) = item.col_start {
+            let c = (line - 1).max(0) as usize;
+            if c < cursor.1 {
+                cursor.0 += 1;
+            }
+            cursor.1 = c;
+            let mut r = cursor.0;
+            while !grid_span_free(&occupied, r, c, rs, cs, ncols) {
+                r += 1;
+            }
+            grid_mark(&mut occupied, r, c, rs, cs, ncols);
+            item.row = r;
+            item.col = c;
+            cursor = (r, c + cs);
+            if cursor.1 >= ncols.max(1) {
+                cursor = (r + 1, 0);
+            }
+        } else {
+            let (mut r, mut c) = cursor;
+            loop {
+                if c + cs > ncols.max(1) {
+                    c = 0;
+                    r += 1;
+                    continue;
+                }
+                if grid_span_free(&occupied, r, c, rs, cs, ncols) {
+                    break;
+                }
+                c += 1;
+            }
+            grid_mark(&mut occupied, r, c, rs, cs, ncols);
+            item.row = r;
+            item.col = c;
+            cursor = (r, c + cs);
+            if cursor.1 >= ncols.max(1) {
+                cursor = (r + 1, 0);
+            }
         }
     }
     let nrows = occupied.len().max(nrows_template).max(1);
@@ -2717,6 +2799,7 @@ fn layout_grid_children(
     }
     let col_gaps = gap_col * ncols.saturating_sub(1) as f32;
     let col_widths = resolve_tracks(&col_tracks, content_width, col_gaps, &auto_col);
+
 
     // Lay out items at their cell widths (0,0) to learn their heights.
     let mut cell_x = vec![0.0f32; ncols];
